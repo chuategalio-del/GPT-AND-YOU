@@ -604,7 +604,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
   if (!env.ALLOWED_SCRIPT_ID || req.params.scriptId !== env.ALLOWED_SCRIPT_ID) {
     return res.status(403).json({ error: "script_not_allowlisted" });
   }
-  const scriptId = scriptId;
+  const scriptId = env.ALLOWED_SCRIPT_ID;
   const parsed = applySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_apply_request" });
   const approval = verifyApproval(parsed.data.approvalToken);
