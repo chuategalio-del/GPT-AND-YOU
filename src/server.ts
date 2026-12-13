@@ -1,4 +1,5 @@
 import express, { Request, Response, NextFunction } from "express";
+import { randomBytes } from "node:crypto";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { google } from "googleapis";
@@ -28,7 +29,7 @@ const oauth = new google.auth.OAuth2(
 
 // Bootstrap-only session store. OAuth credentials are held in process memory;
 // a durable encrypted session store is required before multi-instance production use.
-const sessions = new Map<string, { accessToken: string; refreshToken?: string; expiresAt?: number }>();
+const sessions = new Map<string, { access_token: string; refresh_token?: string; expiry_date?: number }>();
 const oauthStates = new Map<string, number>();
 
 function requireSession(req: Request, res: Response, next: NextFunction) {
@@ -36,8 +37,7 @@ function requireSession(req: Request, res: Response, next: NextFunction) {
   if (!sid) return res.status(401).json({ error: "authentication_required" });
   const session = sessions.get(sid);
   if (!session) return res.status(401).json({ error: "session_expired" });
-  oauth.setCredentials(session);
-  next();
+  const requestAuth = new google.auth.OAuth2(\n    env.GOOGLE_CLIENT_ID,\n    env.GOOGLE_CLIENT_SECRET,\n    env.GOOGLE_REDIRECT_URI\n  );\n  requestAuth.setCredentials(session);\n  res.locals.googleAuth = requestAuth;\n  next();
 }
 
 app.get("/health", (_req, res) => res.json({ ok: true, service: "gpt-and-you-remote-code-bridge" }));
@@ -66,9 +66,9 @@ app.get("/auth/google/callback", async (req, res) => {
     if (!tokens.access_token) return res.status(401).send("Google did not return an access token.");
     const sid = cryptoRandomState() + cryptoRandomState();
     sessions.set(sid, {
-      accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token ?? undefined,
-      expiresAt: tokens.expiry_date ?? undefined
+      access_token: tokens.access_token,
+      refresh_token: tokens.refresh_token ?? undefined,
+      expiry_date: tokens.expiry_date ?? undefined
     });
     res.setHeader("Cache-Control", "no-store");
     res.type("text/plain").send("Authorization successful. Session ID (store securely): " + sid);
@@ -82,7 +82,7 @@ app.get("/api/scripts/:scriptId/files", requireSession, async (req, res) => {
     return res.status(403).json({ error: "script_not_allowlisted" });
   }
   try {
-    const script = google.script({ version: "v1", auth: oauth });
+    const script = google.script({ version: "v1", auth: res.locals.googleAuth });
     const result = await script.projects.getContent({ scriptId: env.ALLOWED_SCRIPT_ID });
     res.setHeader("Cache-Control", "no-store");
     res.json({
@@ -105,7 +105,7 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 function cryptoRandomState(): string {
-  return require("node:crypto").randomBytes(32).toString("hex");
+  return randomBytes(32).toString("hex");
 }
 
 app.listen(env.PORT, () => {
