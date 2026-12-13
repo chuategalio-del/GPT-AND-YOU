@@ -8,12 +8,23 @@ A controlled gateway for inspecting one allowlisted Google Apps Script project a
 - Google OAuth authorization using the least-privilege `script.projects.readonly` scope.
 - `GET /health` health check.
 - `GET /auth/google` starts Google OAuth.
-- `GET /auth/google/callback` completes authorization.
-- `GET /api/scripts/:scriptId/files` reads the allowlisted Apps Script project source.
+- `GET /auth/google/callback` completes authorization and sets an HttpOnly browser session cookie.
+- `POST /auth/logout` clears the browser session.
+- `GET /api/scripts/:scriptId/files` reads the allowlisted Apps Script project source using the browser session cookie.
+
+## Session and OAuth security
+
+- OAuth state is bound to a short-lived, HttpOnly, Secure, SameSite=Lax cookie and checked against the callback state.
+- The session identifier is held only in an HttpOnly, Secure, SameSite=Strict cookie; it is never returned in the callback response or expected in a custom request header.
+- Session cookies expire after seven days. Expired in-memory entries are pruned opportunistically.
+- Responses containing authentication/session outcomes or source are marked `Cache-Control: no-store`.
+- The callback never logs or displays OAuth tokens, authorization codes, or session identifiers.
 
 ## Important limitations
 
-This is an initial foundation, not a production-ready deployment. Temporary OAuth state and session stores are held in process memory and are lost on restart. The callback displays a session token once; treat it as a secret. Before production use, replace this bootstrap session mechanism with a durable encrypted session store, secure browser session cookies, CSRF protections, and a reviewed login UX.
+This is a security improvement for the bootstrap, not a production-ready identity/session platform. OAuth state and session records remain in process memory. A Railway restart or replacement instance invalidates active sessions and in-flight OAuth state. The next hardening stage should use a durable, encrypted session store with key rotation and explicit revocation before multi-instance or long-lived production use.
+
+The current browser-cookie flow assumes the Gateway is used from the same browser origin. Do not expose session cookies to client-side JavaScript or forward them to unrelated origins.
 
 ## Required configuration
 
