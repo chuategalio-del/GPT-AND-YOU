@@ -509,7 +509,8 @@ function requireFounderSession(req: Request, res: Response, next: NextFunction):
       res.status(403).json({ error: "invalid_request_origin" });
       return;
     }
-    if (!env.FOUNDER_EMAIL) {
+    const configuredFounderEmail = env.FOUNDER_EMAIL?.trim().toLowerCase();
+    if (!configuredFounderEmail) {
       res.status(503).json({ error: "founder_identity_not_configured" });
       return;
     }
@@ -517,7 +518,7 @@ function requireFounderSession(req: Request, res: Response, next: NextFunction):
       const identity = google.oauth2({ version: "v2", auth: res.locals.googleAuth });
       const response = await identity.userinfo.get();
       const email = String(response.data.email ?? "").trim().toLowerCase();
-      if (!response.data.verified_email || email !== env.FOUNDER_EMAIL.trim().toLowerCase()) {
+      if (!response.data.verified_email || email !== configuredFounderEmail) {
         res.status(403).json({ error: "founder_access_required" });
         return;
       }
