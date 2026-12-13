@@ -33,6 +33,8 @@ const envSchema = z.object({
 const env = envSchema.parse(process.env);
 const app = express();
 app.disable("x-powered-by");
+// Railway terminates TLS and forwards requests through one trusted proxy hop.
+app.set("trust proxy", 1);
 app.use(helmet());
 app.use(express.json({ limit: "32kb" }));
 app.use(rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false }));
