@@ -37,7 +37,14 @@ function requireSession(req: Request, res: Response, next: NextFunction) {
   if (!sid) return res.status(401).json({ error: "authentication_required" });
   const session = sessions.get(sid);
   if (!session) return res.status(401).json({ error: "session_expired" });
-  const requestAuth = new google.auth.OAuth2(\n    env.GOOGLE_CLIENT_ID,\n    env.GOOGLE_CLIENT_SECRET,\n    env.GOOGLE_REDIRECT_URI\n  );\n  requestAuth.setCredentials(session);\n  res.locals.googleAuth = requestAuth;\n  next();
+  const requestAuth = new google.auth.OAuth2(
+    env.GOOGLE_CLIENT_ID,
+    env.GOOGLE_CLIENT_SECRET,
+    env.GOOGLE_REDIRECT_URI
+  );
+  requestAuth.setCredentials(session);
+  res.locals.googleAuth = requestAuth;
+  next();
 }
 
 app.get("/health", (_req, res) => res.json({ ok: true, service: "gpt-and-you-remote-code-bridge" }));
@@ -110,5 +117,6 @@ function cryptoRandomState(): string {
 
 app.listen(env.PORT, () => {
   // Deliberately avoid logging environment values or credentials.
-  process.stdout.write(`Remote Code Bridge listening on port ${env.PORT}\n`);
+  process.stdout.write(`Remote Code Bridge listening on port ${env.PORT}
+`);
 });
