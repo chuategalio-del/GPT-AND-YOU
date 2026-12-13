@@ -13,7 +13,7 @@ import {
   renameSync,
   writeFileSync
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { google } from "googleapis";
@@ -348,6 +348,22 @@ app.get("/auth/google/callback", async (req, res) => {
 });
 
 app.post("/auth/logout", (req, res) => {
+  const origin = req.get("origin");
+  const host = req.get("host");
+  let originIsValid = false;
+  try {
+    const parsedOrigin = origin ? new URL(origin) : null;
+    originIsValid = Boolean(
+      parsedOrigin &&
+      host &&
+      parsedOrigin.protocol === "https:" &&
+      parsedOrigin.host === host
+    );
+  } catch {
+    originIsValid = false;
+  }
+  if (!originIsValid) return res.status(403).json({ error: "invalid_request_origin" });
+
   const sid = readCookie(req, SESSION_COOKIE);
   try {
     if (sid) sessionStore?.delete(sid);
