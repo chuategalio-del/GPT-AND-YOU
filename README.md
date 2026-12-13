@@ -9,22 +9,26 @@ A controlled gateway for inspecting one allowlisted Google Apps Script project a
 - `GET /health` health check.
 - `GET /auth/google` starts Google OAuth.
 - `GET /auth/google/callback` completes authorization and sets an HttpOnly browser session cookie.
-- `POST /auth/logout` clears the browser session.
+- `POST /auth/logout` revokes the stored browser session and clears its cookie.
 - `GET /api/scripts/:scriptId/files` reads the allowlisted Apps Script project source using the browser session cookie.
 
 ## Session and OAuth security
 
-- OAuth state is bound to a short-lived, HttpOnly, Secure, SameSite=Lax cookie and checked against the callback state.
+- OAuth state is bound to a short-lived, HttpOnly, Secure, SameSite=Lax cookie and checked against the callback state. OAuth state is intentionally kept in process memory; a restart invalidates an in-flight OAuth attempt, which can simply be restarted.
 - The session identifier is held only in an HttpOnly, Secure, SameSite=Strict cookie; it is never returned in the callback response or expected in a custom request header.
-- Session cookies expire after seven days. Expired in-memory entries are pruned opportunistically.
+- Only a SHA-256 hash of the session identifier is stored. Google credentials are encrypted at rest using AES-256-GCM with a 32-byte key supplied through `SESSION_ENCRYPTION_KEY`.
+- The encrypted session file is stored under `DATA_DIR` (Railway mount: `/data`). Writes use a temporary file and atomic rename; the file is created with owner-only permissions.
+- Session records expire after seven days. Logout removes the server-side record. Expired records are pruned.
+- Google token refresh events update the encrypted stored credentials. Tokens, authorization codes, session identifiers, and full upstream error payloads are never logged or returned.
 - Responses containing authentication/session outcomes or source are marked `Cache-Control: no-store`.
-- The callback never logs or displays OAuth tokens, authorization codes, or session identifiers.
 
-## Important limitations
+## Deployment constraints
 
-This is a security improvement for the bootstrap, not a production-ready identity/session platform. OAuth state and session records remain in process memory. A Railway restart or replacement instance invalidates active sessions and in-flight OAuth state. The next hardening stage should use a durable, encrypted session store with key rotation and explicit revocation before multi-instance or long-lived production use.
-
-The current browser-cookie flow assumes the Gateway is used from the same browser origin. Do not expose session cookies to client-side JavaScript or forward them to unrelated origins.
+- The encrypted file store requires a persistent Railway volume mounted at `/data`; without it, the filesystem may be ephemeral and sessions will not survive replacement.
+- Run exactly one Gateway replica while using this file-backed store. Do not scale horizontally or attach the same file store to multiple processes. A future multi-instance deployment should migrate to a transactional shared database.
+- Keep `SESSION_ENCRYPTION_KEY` stable and backed up securely. Rotating it without re-encrypting existing records makes current sessions unreadable and requires users to authenticate again.
+- OAuth state is short-lived and memory-only. A process restart during Google consent requires the user to restart the authorization flow.
+- This hardening is a single-instance persistent session foundation, not a complete production identity platform. Review operational backups, key recovery, alerting, and shared-store migration before scaling or long-term production use.
 
 ## Required configuration
 
@@ -34,9 +38,11 @@ Copy `.env.example` values into the deployment environment (Railway Variables). 
 - `GOOGLE_CLIENT_SECRET`
 - `GOOGLE_REDIRECT_URI` — exact deployed callback URL ending in `/auth/google/callback`
 - `ALLOWED_SCRIPT_ID` — the intended GPT AND YOU Apps Script ID
+- `SESSION_ENCRYPTION_KEY` — exactly 32 random bytes encoded as 64 hexadecimal characters; keep it secret and stable
+- `DATA_DIR` — persistent volume mount path; use `/data` on Railway
 - `PORT` — supplied by Railway
 
-In Google Cloud, enable the Google Apps Script API and configure the OAuth consent screen. Add the exact callback URL as an authorized redirect URI on the OAuth client.
+In Google Cloud, enable the Google Apps Script API and configure the OAuth consent screen. Add the exact callback URL as an authorized redirect URI on the OAuth client. The JavaScript origin, if configured, must contain only the scheme and host, with no path.
 
 In the Apps Script dashboard, enable API access for third-party applications. The user must authorize the gateway with the read-only scope.
 
