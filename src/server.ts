@@ -8,10 +8,10 @@ import { z } from "zod";
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
   NODE_ENV: z.enum(["development", "production", "test"]).default("production"),
-  GOOGLE_CLIENT_ID: z.string().min(1),
-  GOOGLE_CLIENT_SECRET: z.string().min(1),
-  GOOGLE_REDIRECT_URI: z.string().url(),
-  ALLOWED_SCRIPT_ID: z.string().min(10)
+  GOOGLE_CLIENT_ID: z.string().min(1).optional(),
+  GOOGLE_CLIENT_SECRET: z.string().min(1).optional(),
+  GOOGLE_REDIRECT_URI: z.string().url().optional(),
+  ALLOWED_SCRIPT_ID: z.string().min(10).optional()
 });
 
 const env = envSchema.parse(process.env);
@@ -22,15 +22,17 @@ app.use(express.json({ limit: "32kb" }));
 app.use(rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false }));
 
 const oauth = new google.auth.OAuth2(
-  env.GOOGLE_CLIENT_ID,
-  env.GOOGLE_CLIENT_SECRET,
-  env.GOOGLE_REDIRECT_URI
+  env.GOOGLE_CLIENT_ID ?? "",
+  env.GOOGLE_CLIENT_SECRET ?? "",
+  env.GOOGLE_REDIRECT_URI ?? ""
 );
 
-// Bootstrap-only session store. OAuth credentials are held in process memory;
-// a durable encrypted session store is required before multi-instance production use.
 const sessions = new Map<string, { access_token: string; refresh_token?: string; expiry_date?: number }>();
 const oauthStates = new Map<string, number>();
+
+function oauthReady(): boolean {
+  return Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GOOGLE_REDIRECT_URI);
+}
 
 function requireSession(req: Request, res: Response, next: NextFunction) {
   const sid = req.header("x-gayu-session");
@@ -38,18 +40,22 @@ function requireSession(req: Request, res: Response, next: NextFunction) {
   const session = sessions.get(sid);
   if (!session) return res.status(401).json({ error: "session_expired" });
   const requestAuth = new google.auth.OAuth2(
-    env.GOOGLE_CLIENT_ID,
-    env.GOOGLE_CLIENT_SECRET,
-    env.GOOGLE_REDIRECT_URI
+    env.GOOGLE_CLIENT_ID ?? "",
+    env.GOOGLE_CLIENT_SECRET ?? "",
+    env.GOOGLE_REDIRECT_URI ?? ""
   );
   requestAuth.setCredentials(session);
   res.locals.googleAuth = requestAuth;
   next();
 }
 
-app.get("/health", (_req, res) => res.json({ ok: true, service: "gpt-and-you-remote-code-bridge" }));
+app.get("/health", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ ok: true, service: "gpt-and-you-remote-code-bridge", oauthConfigured: oauthReady() });
+});
 
 app.get("/auth/google", (_req, res) => {
+  if (!oauthReady()) return res.status(503).json({ error: "oauth_not_configured" });
   const state = cryptoRandomState();
   oauthStates.set(state, Date.now() + 10 * 60_000);
   const url = oauth.generateAuthUrl({
@@ -62,6 +68,7 @@ app.get("/auth/google", (_req, res) => {
 });
 
 app.get("/auth/google/callback", async (req, res) => {
+  if (!oauthReady()) return res.status(503).send("OAuth is not configured.");
   const state = String(req.query.state ?? "");
   const expiry = oauthStates.get(state);
   oauthStates.delete(state);
@@ -85,6 +92,7 @@ app.get("/auth/google/callback", async (req, res) => {
 });
 
 app.get("/api/scripts/:scriptId/files", requireSession, async (req, res) => {
+  if (!env.ALLOWED_SCRIPT_ID) return res.status(503).json({ error: "script_allowlist_not_configured" });
   if (req.params.scriptId !== env.ALLOWED_SCRIPT_ID) {
     return res.status(403).json({ error: "script_not_allowlisted" });
   }
@@ -107,7 +115,6 @@ app.get("/api/scripts/:scriptId/files", requireSession, async (req, res) => {
 
 app.use((_req, res) => res.status(404).json({ error: "not_found" }));
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  // Do not return exception details, tokens, or upstream response bodies.
   res.status(500).json({ error: "internal_error" });
 });
 
@@ -115,8 +122,6 @@ function cryptoRandomState(): string {
   return randomBytes(32).toString("hex");
 }
 
-app.listen(env.PORT, () => {
-  // Deliberately avoid logging environment values or credentials.
-  process.stdout.write(`Remote Code Bridge listening on port ${env.PORT}
-`);
+app.listen(env.PORT, "0.0.0.0", () => {
+  process.stdout.write(`Remote Code Bridge listening on port ${env.PORT}\n`);
 });
