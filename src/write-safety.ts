@@ -28,9 +28,9 @@ export function consumeOneTimeNonce(
     // transactional store/lock.
     appendFileSync(auditPath, JSON.stringify({
       at: new Date().toISOString(),
+      ...metadata,
       event: "approval_token_consumed",
-      nonceHash,
-      ...metadata
+      nonceHash
     }) + "\n", { encoding: "utf8", mode: 0o600 });
     return true;
   } catch {
