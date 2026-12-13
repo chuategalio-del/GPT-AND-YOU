@@ -16,6 +16,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { join } from "node:path";
+import { consumeOneTimeNonce, runMutationWithRollback } from "./write-safety";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { google } from "googleapis";
@@ -484,6 +485,10 @@ function verifyApproval(token: string): ApprovalPayload | undefined {
   }
 }
 
+function consumeApprovalNonce(nonce: string, metadata: Record<string, unknown>): boolean {
+  return consumeOneTimeNonce(join(env.DATA_DIR, "write-audit.jsonl"), nonce, metadata);
+}
+
 function auditWrite(event: Record<string, unknown>): boolean {
   try {
     const line = JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n";
@@ -636,21 +641,18 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     });
     if (!snapshotAudited) return res.status(503).json({ error: "write_audit_unavailable", snapshotVersion });
 
-    await script.projects.updateContent({
+    // Consume durably before any source mutation. Synchronous check+append is atomic
+    // within this single Node process; production must remain single-replica.
+    const nonceConsumed = consumeApprovalNonce(approval.nonce, {
       scriptId: env.ALLOWED_SCRIPT_ID,
-      requestBody: {
-        files: parsed.data.files.map(file => ({
-          name: file.name,
-          type: file.type as never,
-          source: file.source
-        }))
-      }
+      founderEmail,
+      targetHash: approval.targetHash
     });
+    if (!nonceConsumed) {
+      return res.status(409).json({ error: "approval_token_already_used_or_audit_unavailable", snapshotVersion });
+    }
 
-    const after = await getAllowlistedScriptFiles(env.ALLOWED_SCRIPT_ID, res.locals.googleAuth);
-    const actualHash = hashFiles(after);
-    if (actualHash !== approval.targetHash) {
-      let rollbackSucceeded = false;
+    const rollback = async (): Promise<boolean> => {
       try {
         const snapshotContent = await script.projects.getContent({
           scriptId: env.ALLOWED_SCRIPT_ID,
@@ -666,25 +668,47 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
             }))
           }
         });
-        rollbackSucceeded = hashFiles(await getAllowlistedScriptFiles(env.ALLOWED_SCRIPT_ID, res.locals.googleAuth)) === currentHash;
+        return hashFiles(await getAllowlistedScriptFiles(env.ALLOWED_SCRIPT_ID, res.locals.googleAuth)) === currentHash;
       } catch {
-        rollbackSucceeded = false;
+        return false;
       }
+    };
+
+    const mutationResult = await runMutationWithRollback(
+      async () => {
+        await script.projects.updateContent({
+          scriptId: env.ALLOWED_SCRIPT_ID,
+          requestBody: {
+            files: parsed.data.files.map(file => ({
+              name: file.name,
+              type: file.type as never,
+              source: file.source
+            }))
+          }
+        });
+      },
+      async () => hashFiles(await getAllowlistedScriptFiles(env.ALLOWED_SCRIPT_ID, res.locals.googleAuth)) === approval.targetHash,
+      rollback
+    );
+
+    if (!mutationResult.verified) {
       auditWrite({
         event: "write_verification_failed",
         scriptId: env.ALLOWED_SCRIPT_ID,
         founderEmail,
         expectedHash: approval.targetHash,
-        actualHash,
         snapshotVersion,
-        rollbackSucceeded
+        rollbackAttempted: mutationResult.rollbackAttempted,
+        rollbackSucceeded: mutationResult.rollbackSucceeded
       });
       return res.status(502).json({
         error: "write_verification_failed",
-        rollbackAttempted: true,
-        rollbackSucceeded
+        rollbackAttempted: mutationResult.rollbackAttempted,
+        rollbackSucceeded: mutationResult.rollbackSucceeded,
+        snapshotVersion
       });
     }
+    const actualHash = approval.targetHash;
 
     let resultingVersion: number | undefined;
     try {
@@ -728,7 +752,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     return res.status(502).json({
       error: "apps_script_write_failed",
       snapshotVersion: snapshotVersion ?? null,
-      message: "The write did not complete cleanly. Inspect the project source and audit log before retrying."
+      message: "The write did not complete cleanly. The approval token is consumed if mutation was reached; inspect the source and audit log before retrying."
     });
   }
 });
