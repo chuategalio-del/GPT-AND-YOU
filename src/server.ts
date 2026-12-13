@@ -604,11 +604,12 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
   if (!env.ALLOWED_SCRIPT_ID || req.params.scriptId !== env.ALLOWED_SCRIPT_ID) {
     return res.status(403).json({ error: "script_not_allowlisted" });
   }
+  const scriptId = scriptId;
   const parsed = applySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_apply_request" });
   const approval = verifyApproval(parsed.data.approvalToken);
   const founderEmail = String(res.locals.founderEmail);
-  if (!approval || approval.scriptId !== env.ALLOWED_SCRIPT_ID ||
+  if (!approval || approval.scriptId !== scriptId ||
       approval.founderEmail !== founderEmail ||
       approval.targetHash !== hashFiles(parsed.data.files)) {
     return res.status(403).json({ error: "approval_token_invalid_or_mismatched" });
@@ -617,7 +618,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
   let snapshotVersion: number | undefined;
   try {
     const script = google.script({ version: "v1", auth: res.locals.googleAuth });
-    const current = await getAllowlistedScriptFiles(env.ALLOWED_SCRIPT_ID, res.locals.googleAuth);
+    const current = await getAllowlistedScriptFiles(scriptId, res.locals.googleAuth);
     const currentHash = hashFiles(current);
     if (currentHash !== approval.currentHash) {
       return res.status(409).json({ error: "source_changed_after_approval", currentHash });
@@ -628,7 +629,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     // Consume durably before snapshot creation or source mutation. A failed attempt
     // requires a fresh preview; replaying this approval token is never permitted.
     const nonceConsumed = consumeApprovalNonce(approval.nonce, {
-      scriptId: env.ALLOWED_SCRIPT_ID,
+      scriptId: scriptId,
       founderEmail,
       targetHash: approval.targetHash
     });
@@ -637,7 +638,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     }
 
     const snapshot = await script.projects.versions.create({
-      scriptId: env.ALLOWED_SCRIPT_ID,
+      scriptId: scriptId,
       requestBody: { description: "Automatic pre-write snapshot by GPT AND YOU Gateway" }
     });
     snapshotVersion = snapshot.data.versionNumber ?? undefined;
@@ -645,7 +646,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
 
     const snapshotAudited = auditWrite({
       event: "write_snapshot_created",
-      scriptId: env.ALLOWED_SCRIPT_ID,
+      scriptId: scriptId,
       founderEmail,
       sourceHash: currentHash,
       snapshotVersion
@@ -655,11 +656,11 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     const rollback = async (): Promise<boolean> => {
       try {
         const snapshotContent = await script.projects.getContent({
-          scriptId: env.ALLOWED_SCRIPT_ID,
+          scriptId: scriptId,
           versionNumber: snapshotVersion
         });
         await script.projects.updateContent({
-          scriptId: env.ALLOWED_SCRIPT_ID,
+          scriptId: scriptId,
           requestBody: {
             files: (snapshotContent.data.files ?? []).map(file => ({
               name: file.name ?? "",
@@ -668,7 +669,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
             }))
           }
         });
-        return hashFiles(await getAllowlistedScriptFiles(env.ALLOWED_SCRIPT_ID, res.locals.googleAuth)) === currentHash;
+        return hashFiles(await getAllowlistedScriptFiles(scriptId, res.locals.googleAuth)) === currentHash;
       } catch {
         return false;
       }
@@ -677,7 +678,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     const mutationResult = await runMutationWithRollback(
       async () => {
         await script.projects.updateContent({
-          scriptId: env.ALLOWED_SCRIPT_ID,
+          scriptId: scriptId,
           requestBody: {
             files: parsed.data.files.map(file => ({
               name: file.name,
@@ -687,14 +688,14 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
           }
         });
       },
-      async () => hashFiles(await getAllowlistedScriptFiles(env.ALLOWED_SCRIPT_ID, res.locals.googleAuth)) === approval.targetHash,
+      async () => hashFiles(await getAllowlistedScriptFiles(scriptId, res.locals.googleAuth)) === approval.targetHash,
       rollback
     );
 
     if (!mutationResult.verified) {
       auditWrite({
         event: "write_verification_failed",
-        scriptId: env.ALLOWED_SCRIPT_ID,
+        scriptId: scriptId,
         founderEmail,
         expectedHash: approval.targetHash,
         snapshotVersion,
@@ -713,7 +714,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     let resultingVersion: number | undefined;
     try {
       const version = await script.projects.versions.create({
-        scriptId: env.ALLOWED_SCRIPT_ID,
+        scriptId: scriptId,
         requestBody: { description: "Founder-approved source update via GPT AND YOU Gateway" }
       });
       resultingVersion = version.data.versionNumber ?? undefined;
@@ -723,7 +724,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
 
     const auditLogged = auditWrite({
       event: "write_applied_and_verified",
-      scriptId: env.ALLOWED_SCRIPT_ID,
+      scriptId: scriptId,
       founderEmail,
       previousHash: currentHash,
       appliedHash: actualHash,
@@ -734,7 +735,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     return res.json({
       ok: true,
       verified: true,
-      scriptId: env.ALLOWED_SCRIPT_ID,
+      scriptId: scriptId,
       previousHash: currentHash,
       appliedHash: actualHash,
       snapshotVersion,
@@ -745,7 +746,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
   } catch {
     auditWrite({
       event: "write_failed",
-      scriptId: env.ALLOWED_SCRIPT_ID,
+      scriptId: scriptId,
       founderEmail,
       snapshotVersion: snapshotVersion ?? null
     });
