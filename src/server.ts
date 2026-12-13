@@ -484,9 +484,14 @@ function verifyApproval(token: string): ApprovalPayload | undefined {
   }
 }
 
-function auditWrite(event: Record<string, unknown>): void {
-  const line = JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n";
-  appendFileSync(join(env.DATA_DIR, "write-audit.jsonl"), line, { encoding: "utf8", mode: 0o600 });
+function auditWrite(event: Record<string, unknown>): boolean {
+  try {
+    const line = JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n";
+    appendFileSync(join(env.DATA_DIR, "write-audit.jsonl"), line, { encoding: "utf8", mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function requireFounderSession(req: Request, res: Response, next: NextFunction): void {
@@ -549,6 +554,7 @@ app.post("/api/scripts/:scriptId/changes/preview", requireFounderSession, async 
     const validationError = validateReplacementFiles(current, parsed.data.files);
     if (validationError) return res.status(400).json({ error: validationError });
     const targetHash = hashFiles(parsed.data.files);
+    if (targetHash === currentHash) return res.status(400).json({ error: "no_changes_to_apply" });
     const expiresAt = Date.now() + 5 * 60 * 1000;
     const payload: ApprovalPayload = {
       scriptId: env.ALLOWED_SCRIPT_ID,
@@ -562,7 +568,7 @@ app.post("/api/scripts/:scriptId/changes/preview", requireFounderSession, async 
     const changedFiles = normalizeFiles(parsed.data.files)
       .filter(file => current.find(item => item.name === file.name)?.source !== file.source)
       .map(file => file.name);
-    auditWrite({
+    const auditLogged = auditWrite({
       event: "write_preview_created",
       scriptId: env.ALLOWED_SCRIPT_ID,
       founderEmail: payload.founderEmail,
@@ -571,6 +577,7 @@ app.post("/api/scripts/:scriptId/changes/preview", requireFounderSession, async 
       changedFiles,
       expiresAt
     });
+    if (!auditLogged) return res.status(503).json({ error: "write_audit_unavailable" });
     res.setHeader("Cache-Control", "no-store");
     return res.json({
       ok: true,
@@ -619,13 +626,14 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     snapshotVersion = snapshot.data.versionNumber ?? undefined;
     if (!snapshotVersion) return res.status(502).json({ error: "pre_write_snapshot_failed" });
 
-    auditWrite({
+    const snapshotAudited = auditWrite({
       event: "write_snapshot_created",
       scriptId: env.ALLOWED_SCRIPT_ID,
       founderEmail,
       sourceHash: currentHash,
       snapshotVersion
     });
+    if (!snapshotAudited) return res.status(503).json({ error: "write_audit_unavailable", snapshotVersion });
 
     await script.projects.updateContent({
       scriptId: env.ALLOWED_SCRIPT_ID,
@@ -688,7 +696,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
       resultingVersion = undefined;
     }
 
-    auditWrite({
+    const auditLogged = auditWrite({
       event: "write_applied_and_verified",
       scriptId: env.ALLOWED_SCRIPT_ID,
       founderEmail,
@@ -706,6 +714,7 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
       appliedHash: actualHash,
       snapshotVersion,
       resultingVersion: resultingVersion ?? null,
+      auditLogged,
       message: "Source update was read back and hash-verified. No deployment or script execution was performed."
     });
   } catch {
