@@ -625,6 +625,17 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
     const validationError = validateReplacementFiles(current, parsed.data.files);
     if (validationError) return res.status(400).json({ error: validationError });
 
+    // Consume durably before snapshot creation or source mutation. A failed attempt
+    // requires a fresh preview; replaying this approval token is never permitted.
+    const nonceConsumed = consumeApprovalNonce(approval.nonce, {
+      scriptId: env.ALLOWED_SCRIPT_ID,
+      founderEmail,
+      targetHash: approval.targetHash
+    });
+    if (!nonceConsumed) {
+      return res.status(409).json({ error: "approval_token_already_used_or_audit_unavailable" });
+    }
+
     const snapshot = await script.projects.versions.create({
       scriptId: env.ALLOWED_SCRIPT_ID,
       requestBody: { description: "Automatic pre-write snapshot by GPT AND YOU Gateway" }
@@ -640,17 +651,6 @@ app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (r
       snapshotVersion
     });
     if (!snapshotAudited) return res.status(503).json({ error: "write_audit_unavailable", snapshotVersion });
-
-    // Consume durably before any source mutation. Synchronous check+append is atomic
-    // within this single Node process; production must remain single-replica.
-    const nonceConsumed = consumeApprovalNonce(approval.nonce, {
-      scriptId: env.ALLOWED_SCRIPT_ID,
-      founderEmail,
-      targetHash: approval.targetHash
-    });
-    if (!nonceConsumed) {
-      return res.status(409).json({ error: "approval_token_already_used_or_audit_unavailable", snapshotVersion });
-    }
 
     const rollback = async (): Promise<boolean> => {
       try {
