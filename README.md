@@ -57,9 +57,10 @@ In the Apps Script dashboard, enable API access for third-party applications. Th
 - A write is a two-step operation: preview first, then apply with the short-lived HMAC-signed approval token returned by preview. The token is bound to the Founder identity, script ID, current source hash, and exact proposed source hash.
 - Proposals are rejected if the live source changed after review, if file names/types differ from the existing project, if names are duplicated/unsafe, or if the payload exceeds the configured limit.
 - Before changing source, the gateway creates an immutable Apps Script version as a rollback snapshot. It then calls `projects.updateContent`, reads the source back, and compares the canonical SHA-256 hash. A mismatch triggers an attempted rollback to the snapshot.
-- Write audit events are appended to `DATA_DIR/write-audit.jsonl`; they contain hashes, file names, version numbers, timestamps, and Founder email, never source text or credentials.
+- Write audit events are appended to `DATA_DIR/write-audit.jsonl`; they contain hashes, file names, version numbers, timestamps, and Founder email, never source text or credentials. Approval nonces are hashed and durably marked consumed before snapshot/mutation; replay is rejected, and a failed attempt requires a new preview. The synchronous check-and-append relies on the Gateway running as a single Node process/replica; use a shared transactional store/lock before scaling horizontally.
 - This API changes Apps Script source only. It does not deploy a web app, execute Apps Script functions, or run tests inside Apps Script.
 - Apps Script `projects.updateContent` replaces the project's complete file set. This implementation deliberately requires the proposed file set to match the live set exactly; additions/deletions require a separate reviewed workflow.
+- `npm test` exercises durable replay rejection and rollback after both thrown writes and failed read-back verification.
 - Never log OAuth tokens, secrets, authorization codes, session identifiers, or full upstream error payloads.
 
 ## Local checks
