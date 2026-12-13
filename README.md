@@ -16,6 +16,7 @@ A controlled gateway for inspecting one allowlisted Google Apps Script project a
 
 - OAuth state is bound to a short-lived, HttpOnly, Secure, SameSite=Lax cookie and checked against the callback state. OAuth state is intentionally kept in process memory; a restart invalidates an in-flight OAuth attempt, which can simply be restarted.
 - The session identifier is held only in an HttpOnly, Secure, SameSite=Strict cookie; it is never returned in the callback response or expected in a custom request header.
+- Logout rejects requests without an HTTPS Origin matching the Gateway host, providing an explicit same-origin CSRF check in addition to SameSite cookie restrictions.
 - Only a SHA-256 hash of the session identifier is stored. Google credentials are encrypted at rest using AES-256-GCM with a 32-byte key supplied through `SESSION_ENCRYPTION_KEY`.
 - The encrypted session file is stored under `DATA_DIR` (Railway mount: `/data`). Writes use a temporary file and atomic rename; the file is created with owner-only permissions.
 - Session records expire after seven days. Logout removes the server-side record. Expired records are pruned.
