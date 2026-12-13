@@ -39,7 +39,7 @@ app.disable("x-powered-by");
 // Railway terminates TLS and forwards requests through one trusted proxy hop.
 app.set("trust proxy", 1);
 app.use(helmet());
-app.use(express.json({ limit: "32kb" }));
+app.use(express.json({ limit: "2mb" }));
 app.use(rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false }));
 
 const SESSION_COOKIE = "__Host-gayu_session";
