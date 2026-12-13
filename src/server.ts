@@ -260,7 +260,15 @@ function requireSession(req: Request, res: Response, next: NextFunction) {
   requestAuth.setCredentials(stored.credentials);
   requestAuth.on("tokens", tokens => {
     try {
-      sessionStore.save(sid, { ...stored.credentials, ...tokens }, stored.expiresAt);
+      sessionStore.save(sid, {
+        ...stored.credentials,
+        access_token: tokens.access_token ?? stored.credentials.access_token,
+        refresh_token: tokens.refresh_token ?? stored.credentials.refresh_token,
+        expiry_date: tokens.expiry_date ?? stored.credentials.expiry_date,
+        token_type: tokens.token_type ?? stored.credentials.token_type,
+        scope: tokens.scope ?? stored.credentials.scope,
+        id_token: tokens.id_token ?? stored.credentials.id_token
+      }, stored.expiresAt);
     } catch {
       // Never log token material. The current request may still complete.
     }
