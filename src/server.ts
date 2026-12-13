@@ -3,6 +3,7 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   randomBytes,
   timingSafeEqual
 } from "node:crypto";
@@ -10,10 +11,12 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  appendFileSync,
   renameSync,
   writeFileSync
 } from "node:fs";
 import { join } from "node:path";
+import { consumeOneTimeNonce, runMutationWithRollback } from "./write-safety";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { google } from "googleapis";
@@ -26,6 +29,7 @@ const envSchema = z.object({
   GOOGLE_CLIENT_SECRET: z.string().min(1).optional(),
   GOOGLE_REDIRECT_URI: z.string().url().optional(),
   ALLOWED_SCRIPT_ID: z.string().min(10).optional(),
+  FOUNDER_EMAIL: z.string().email().optional(),
   DATA_DIR: z.string().min(1).default("/data"),
   SESSION_ENCRYPTION_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
 });
@@ -36,7 +40,7 @@ app.disable("x-powered-by");
 // Railway terminates TLS and forwards requests through one trusted proxy hop.
 app.set("trust proxy", 1);
 app.use(helmet());
-app.use(express.json({ limit: "32kb" }));
+app.use(express.json({ limit: "2mb" }));
 app.use(rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false }));
 
 const SESSION_COOKIE = "__Host-gayu_session";
@@ -300,7 +304,7 @@ app.get("/auth/google", (_req, res) => {
   const url = oauth.generateAuthUrl({
     access_type: "offline",
     prompt: "consent",
-    scope: ["https://www.googleapis.com/auth/script.projects.readonly"],
+    scope: ["openid", "email", "https://www.googleapis.com/auth/script.projects"],
     state
   });
   res.redirect(url);
@@ -386,18 +390,374 @@ app.get("/api/scripts/:scriptId/files", requireSession, async (req, res) => {
     const script = google.script({ version: "v1", auth: res.locals.googleAuth });
     const result = await script.projects.getContent({ scriptId: env.ALLOWED_SCRIPT_ID });
     res.setHeader("Cache-Control", "no-store");
+    const files = (result.data.files ?? []).map(file => ({
+      name: file.name ?? "",
+      type: file.type ?? "",
+      source: file.source ?? ""
+    }));
     res.json({
       scriptId: env.ALLOWED_SCRIPT_ID,
-      files: (result.data.files ?? []).map(file => ({
-        name: file.name,
-        type: file.type,
-        source: file.source ?? ""
-      }))
+      sourceHash: hashFiles(files),
+      files
     });
   } catch {
     res.status(502).json({ error: "apps_script_api_request_failed" });
   }
 });
+
+
+type ScriptSourceFile = { name: string; type: string; source: string };
+const writeFilesSchema = z.array(z.object({
+  name: z.string().min(1).max(128),
+  type: z.string().min(1).max(32),
+  source: z.string().max(300_000)
+})).min(1).max(50);
+const previewSchema = z.object({
+  expectedCurrentHash: z.string().regex(/^[0-9a-f]{64}$/),
+  files: writeFilesSchema
+});
+const applySchema = z.object({
+  approvalToken: z.string().min(20).max(4096),
+  files: writeFilesSchema
+});
+
+function normalizeFiles(files: ScriptSourceFile[]): ScriptSourceFile[] {
+  return [...files]
+    .map(file => ({ name: file.name, type: file.type, source: file.source }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function hashFiles(files: ScriptSourceFile[]): string {
+  return createHash("sha256")
+    .update(JSON.stringify(normalizeFiles(files)), "utf8")
+    .digest("hex");
+}
+
+function validateReplacementFiles(current: ScriptSourceFile[], proposed: ScriptSourceFile[]): string | undefined {
+  if (proposed.reduce((sum, file) => sum + Buffer.byteLength(file.source, "utf8"), 0) > 1_500_000) {
+    return "source_payload_too_large";
+  }
+  const names = proposed.map(file => file.name);
+  if (new Set(names).size !== names.length) return "duplicate_file_names";
+  if (proposed.some(file => file.name.includes("/") || file.name.includes("\\") || /[\x00-\x1f]/.test(file.name))) {
+    return "invalid_file_name";
+  }
+  const currentByName = new Map(current.map(file => [file.name, file.type]));
+  if (current.length !== proposed.length) return "file_set_must_match_current_project";
+  for (const file of proposed) {
+    if (!currentByName.has(file.name) || currentByName.get(file.name) !== file.type) {
+      return "file_set_must_match_current_project";
+    }
+  }
+  return undefined;
+}
+
+type ApprovalPayload = {
+  scriptId: string;
+  founderEmail: string;
+  currentHash: string;
+  targetHash: string;
+  expiresAt: number;
+  nonce: string;
+};
+
+function signApproval(payload: ApprovalPayload): string {
+  if (!encryptionKey) throw new Error("approval_signing_key_unavailable");
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const signature = createHmac("sha256", encryptionKey).update(encoded).digest("hex");
+  return encoded + "." + signature;
+}
+
+function verifyApproval(token: string): ApprovalPayload | undefined {
+  if (!encryptionKey) return undefined;
+  const parts = token.split(".");
+  if (parts.length !== 2) return undefined;
+  const expected = createHmac("sha256", encryptionKey).update(parts[0]).digest("hex");
+  if (!safeEqual(parts[1], expected)) return undefined;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")) as ApprovalPayload;
+    if (!payload.scriptId || !payload.founderEmail || !payload.currentHash ||
+        !payload.targetHash || !Number.isFinite(payload.expiresAt) ||
+        !payload.nonce || payload.expiresAt <= Date.now()) return undefined;
+    return payload;
+  } catch {
+    return undefined;
+  }
+}
+
+function consumeApprovalNonce(nonce: string, metadata: Record<string, unknown>): boolean {
+  return consumeOneTimeNonce(join(env.DATA_DIR, "write-audit.jsonl"), nonce, metadata);
+}
+
+function auditWrite(event: Record<string, unknown>): boolean {
+  try {
+    const line = JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n";
+    appendFileSync(join(env.DATA_DIR, "write-audit.jsonl"), line, { encoding: "utf8", mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function requireFounderSession(req: Request, res: Response, next: NextFunction): void {
+  requireSession(req, res, () => {
+    const origin = req.get("origin");
+    const host = req.get("host");
+    let validOrigin = false;
+    try {
+      const parsed = origin ? new URL(origin) : null;
+      validOrigin = Boolean(parsed && host && parsed.protocol === "https:" && parsed.host === host);
+    } catch {
+      validOrigin = false;
+    }
+    if (!validOrigin) {
+      res.status(403).json({ error: "invalid_request_origin" });
+      return;
+    }
+    const configuredFounderEmail = env.FOUNDER_EMAIL?.trim().toLowerCase();
+    if (!configuredFounderEmail) {
+      res.status(503).json({ error: "founder_identity_not_configured" });
+      return;
+    }
+    void (async () => {
+      const identity = google.oauth2({ version: "v2", auth: res.locals.googleAuth });
+      const response = await identity.userinfo.get();
+      const email = String(response.data.email ?? "").trim().toLowerCase();
+      if (!response.data.verified_email || email !== configuredFounderEmail) {
+        res.status(403).json({ error: "founder_access_required" });
+        return;
+      }
+      res.locals.founderEmail = email;
+      next();
+    })().catch(() => {
+      res.status(403).json({ error: "founder_identity_verification_failed" });
+    });
+  });
+}
+
+async function getAllowlistedScriptFiles(scriptId: string, auth: unknown): Promise<ScriptSourceFile[]> {
+  const script = google.script({ version: "v1", auth: auth as never });
+  const result = await script.projects.getContent({ scriptId });
+  return (result.data.files ?? []).map(file => ({
+    name: file.name ?? "",
+    type: file.type ?? "",
+    source: file.source ?? ""
+  }));
+}
+
+app.post("/api/scripts/:scriptId/changes/preview", requireFounderSession, async (req, res) => {
+  if (!env.ALLOWED_SCRIPT_ID || req.params.scriptId !== env.ALLOWED_SCRIPT_ID) {
+    return res.status(403).json({ error: "script_not_allowlisted" });
+  }
+  const parsed = previewSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_change_proposal" });
+  try {
+    const current = await getAllowlistedScriptFiles(env.ALLOWED_SCRIPT_ID, res.locals.googleAuth);
+    const currentHash = hashFiles(current);
+    if (currentHash !== parsed.data.expectedCurrentHash) {
+      return res.status(409).json({ error: "source_changed_since_review", currentHash });
+    }
+    const validationError = validateReplacementFiles(current, parsed.data.files);
+    if (validationError) return res.status(400).json({ error: validationError });
+    const targetHash = hashFiles(parsed.data.files);
+    if (targetHash === currentHash) return res.status(400).json({ error: "no_changes_to_apply" });
+    const expiresAt = Date.now() + 5 * 60 * 1000;
+    const payload: ApprovalPayload = {
+      scriptId: env.ALLOWED_SCRIPT_ID,
+      founderEmail: String(res.locals.founderEmail),
+      currentHash,
+      targetHash,
+      expiresAt,
+      nonce: randomToken()
+    };
+    const approvalToken = signApproval(payload);
+    const changedFiles = normalizeFiles(parsed.data.files)
+      .filter(file => current.find(item => item.name === file.name)?.source !== file.source)
+      .map(file => file.name);
+    const auditLogged = auditWrite({
+      event: "write_preview_created",
+      scriptId: env.ALLOWED_SCRIPT_ID,
+      founderEmail: payload.founderEmail,
+      currentHash,
+      targetHash,
+      changedFiles,
+      expiresAt
+    });
+    if (!auditLogged) return res.status(503).json({ error: "write_audit_unavailable" });
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({
+      ok: true,
+      scriptId: env.ALLOWED_SCRIPT_ID,
+      currentHash,
+      targetHash,
+      changedFiles,
+      approvalToken,
+      expiresAt: new Date(expiresAt).toISOString(),
+      message: "Preview only. No Apps Script source has been changed. Submit this one-time token to the apply endpoint to approve this exact source payload."
+    });
+  } catch {
+    return res.status(502).json({ error: "apps_script_preview_failed" });
+  }
+});
+
+app.post("/api/scripts/:scriptId/changes/apply", requireFounderSession, async (req, res) => {
+  if (!env.ALLOWED_SCRIPT_ID || req.params.scriptId !== env.ALLOWED_SCRIPT_ID) {
+    return res.status(403).json({ error: "script_not_allowlisted" });
+  }
+  const scriptId = env.ALLOWED_SCRIPT_ID;
+  const parsed = applySchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_apply_request" });
+  const approval = verifyApproval(parsed.data.approvalToken);
+  const founderEmail = String(res.locals.founderEmail);
+  if (!approval || approval.scriptId !== scriptId ||
+      approval.founderEmail !== founderEmail ||
+      approval.targetHash !== hashFiles(parsed.data.files)) {
+    return res.status(403).json({ error: "approval_token_invalid_or_mismatched" });
+  }
+
+  let snapshotVersion: number | undefined;
+  try {
+    const script = google.script({ version: "v1", auth: res.locals.googleAuth });
+    const current = await getAllowlistedScriptFiles(scriptId, res.locals.googleAuth);
+    const currentHash = hashFiles(current);
+    if (currentHash !== approval.currentHash) {
+      return res.status(409).json({ error: "source_changed_after_approval", currentHash });
+    }
+    const validationError = validateReplacementFiles(current, parsed.data.files);
+    if (validationError) return res.status(400).json({ error: validationError });
+
+    // Consume durably before snapshot creation or source mutation. A failed attempt
+    // requires a fresh preview; replaying this approval token is never permitted.
+    const nonceConsumed = consumeApprovalNonce(approval.nonce, {
+      scriptId: scriptId,
+      founderEmail,
+      targetHash: approval.targetHash
+    });
+    if (!nonceConsumed) {
+      return res.status(409).json({ error: "approval_token_already_used_or_audit_unavailable" });
+    }
+
+    const snapshot = await script.projects.versions.create({
+      scriptId: scriptId,
+      requestBody: { description: "Automatic pre-write snapshot by GPT AND YOU Gateway" }
+    });
+    snapshotVersion = snapshot.data.versionNumber ?? undefined;
+    if (!snapshotVersion) return res.status(502).json({ error: "pre_write_snapshot_failed" });
+
+    const snapshotAudited = auditWrite({
+      event: "write_snapshot_created",
+      scriptId: scriptId,
+      founderEmail,
+      sourceHash: currentHash,
+      snapshotVersion
+    });
+    if (!snapshotAudited) return res.status(503).json({ error: "write_audit_unavailable", snapshotVersion });
+
+    const rollback = async (): Promise<boolean> => {
+      try {
+        const snapshotContent = await script.projects.getContent({
+          scriptId: scriptId,
+          versionNumber: snapshotVersion
+        });
+        await script.projects.updateContent({
+          scriptId: scriptId,
+          requestBody: {
+            files: (snapshotContent.data.files ?? []).map(file => ({
+              name: file.name ?? "",
+              type: file.type as never,
+              source: file.source ?? ""
+            }))
+          }
+        });
+        return hashFiles(await getAllowlistedScriptFiles(scriptId, res.locals.googleAuth)) === currentHash;
+      } catch {
+        return false;
+      }
+    };
+
+    const mutationResult = await runMutationWithRollback(
+      async () => {
+        await script.projects.updateContent({
+          scriptId: scriptId,
+          requestBody: {
+            files: parsed.data.files.map(file => ({
+              name: file.name,
+              type: file.type as never,
+              source: file.source
+            }))
+          }
+        });
+      },
+      async () => hashFiles(await getAllowlistedScriptFiles(scriptId, res.locals.googleAuth)) === approval.targetHash,
+      rollback
+    );
+
+    if (!mutationResult.verified) {
+      auditWrite({
+        event: "write_verification_failed",
+        scriptId: scriptId,
+        founderEmail,
+        expectedHash: approval.targetHash,
+        snapshotVersion,
+        rollbackAttempted: mutationResult.rollbackAttempted,
+        rollbackSucceeded: mutationResult.rollbackSucceeded
+      });
+      return res.status(502).json({
+        error: "write_verification_failed",
+        rollbackAttempted: mutationResult.rollbackAttempted,
+        rollbackSucceeded: mutationResult.rollbackSucceeded,
+        snapshotVersion
+      });
+    }
+    const actualHash = approval.targetHash;
+
+    let resultingVersion: number | undefined;
+    try {
+      const version = await script.projects.versions.create({
+        scriptId: scriptId,
+        requestBody: { description: "Founder-approved source update via GPT AND YOU Gateway" }
+      });
+      resultingVersion = version.data.versionNumber ?? undefined;
+    } catch {
+      resultingVersion = undefined;
+    }
+
+    const auditLogged = auditWrite({
+      event: "write_applied_and_verified",
+      scriptId: scriptId,
+      founderEmail,
+      previousHash: currentHash,
+      appliedHash: actualHash,
+      snapshotVersion,
+      resultingVersion
+    });
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({
+      ok: true,
+      verified: true,
+      scriptId: scriptId,
+      previousHash: currentHash,
+      appliedHash: actualHash,
+      snapshotVersion,
+      resultingVersion: resultingVersion ?? null,
+      auditLogged,
+      message: "Source update was read back and hash-verified. No deployment or script execution was performed."
+    });
+  } catch {
+    auditWrite({
+      event: "write_failed",
+      scriptId: scriptId,
+      founderEmail,
+      snapshotVersion: snapshotVersion ?? null
+    });
+    return res.status(502).json({
+      error: "apps_script_write_failed",
+      snapshotVersion: snapshotVersion ?? null,
+      message: "The write did not complete cleanly. The approval token is consumed if mutation was reached; inspect the source and audit log before retrying."
+    });
+  }
+});
+
 
 app.use((_req, res) => res.status(404).json({ error: "not_found" }));
 app.use((_err: unknown, _req: Request, res: Response, _next: NextFunction) => {
