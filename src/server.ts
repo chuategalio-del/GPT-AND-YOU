@@ -3,6 +3,7 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   randomBytes,
   timingSafeEqual
 } from "node:crypto";
@@ -10,6 +11,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  appendFileSync,
   renameSync,
   writeFileSync
 } from "node:fs";
@@ -26,6 +28,7 @@ const envSchema = z.object({
   GOOGLE_CLIENT_SECRET: z.string().min(1).optional(),
   GOOGLE_REDIRECT_URI: z.string().url().optional(),
   ALLOWED_SCRIPT_ID: z.string().min(10).optional(),
+  FOUNDER_EMAIL: z.string().email().optional(),
   DATA_DIR: z.string().min(1).default("/data"),
   SESSION_ENCRYPTION_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
 });
@@ -300,7 +303,7 @@ app.get("/auth/google", (_req, res) => {
   const url = oauth.generateAuthUrl({
     access_type: "offline",
     prompt: "consent",
-    scope: ["https://www.googleapis.com/auth/script.projects.readonly"],
+    scope: ["openid", "email", "https://www.googleapis.com/auth/script.projects"],
     state
   });
   res.redirect(url);
@@ -386,13 +389,15 @@ app.get("/api/scripts/:scriptId/files", requireSession, async (req, res) => {
     const script = google.script({ version: "v1", auth: res.locals.googleAuth });
     const result = await script.projects.getContent({ scriptId: env.ALLOWED_SCRIPT_ID });
     res.setHeader("Cache-Control", "no-store");
+    const files = (result.data.files ?? []).map(file => ({
+      name: file.name ?? "",
+      type: file.type ?? "",
+      source: file.source ?? ""
+    }));
     res.json({
       scriptId: env.ALLOWED_SCRIPT_ID,
-      files: (result.data.files ?? []).map(file => ({
-        name: file.name,
-        type: file.type,
-        source: file.source ?? ""
-      }))
+      sourceHash: hashFiles(files),
+      files
     });
   } catch {
     res.status(502).json({ error: "apps_script_api_request_failed" });
