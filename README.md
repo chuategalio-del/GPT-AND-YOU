@@ -28,7 +28,7 @@ npm run build
 npm start
 ```
 
-Apply migrations in order: `db/migrations/001_native_core.sql`, then `db/migrations/002_agent_runtime.sql`, then `db/migrations/003_agent_collaboration.sql`, then `db/migrations/004_agent_code_writer.sql`, then `db/migrations/005_code_application_safety.sql`, before enabling the API.
+Apply migrations in order: `db/migrations/001_native_core.sql`, then `db/migrations/002_agent_runtime.sql`, then `db/migrations/003_agent_collaboration.sql`, then `db/migrations/004_agent_code_writer.sql`, then `db/migrations/005_code_application_safety.sql`, then `db/migrations/006_agent_code_repair.sql`, before enabling the API.
 
 ## API
 - `GET /health`
@@ -41,13 +41,13 @@ Apply migrations in order: `db/migrations/001_native_core.sql`, then `db/migrati
 - `POST /api/founder/memory/proposals/:id/review` body: `{ "decision": "approve" | "reject" }`
 - `GET /api/founder/memory`
 - `POST /api/founder/agents/tasks` (Gemini tasks enter pending state; task types include `collaborate` and `code`)
-- `GET /api/founder/agents/tasks/:id/code-proposal` (inspect full generated files before approving publication)
+- `POST /api/founder/agents/tasks/:id/repair-code` (diagnose failed PR checks and request a bounded repair on the same PR branch; max 2 repairs)\n- `GET /api/founder/agents/tasks/:id/code-proposal` (inspect full generated files before approving publication)
 - `POST /api/founder/agents/tasks/:id/apply-code` (Founder-approved code proposal is published to an isolated GitHub branch and opened as a PR)
 - `GET /api/founder/agents/tasks`
 - `POST /api/founder/agents/tasks/:id/review` (approve/reject)
 - `POST /api/founder/agents/tasks/:id/run` (approved tasks only; max 2 concurrent)
 - `GET /api/founder/agents/events`
 
-Founder endpoints require `x-founder-key`. Do not expose the key in browser code; a production web session/BFF must hold it server-side. For `code` tasks, Gemini first reads a bounded snapshot of the current repository from the configured base branch, then generates full-file proposals (up to five files) restricted to `src/`, `tests/`, `db/migrations/`, and `README.md`. Proposal validation is covered by automated tests. Code publication has a one-time application state to prevent duplicate PR creation. A separate Founder-only `apply-code` action publishes the proposal to a new GitHub branch and opens a pull request; it never merges or deploys. Set `GITHUB_TOKEN` with repository Contents and Pull requests write permissions, plus optional `GITHUB_REPOSITORY` and `GITHUB_BASE_BRANCH`. The token is server-side only.
+Founder endpoints require `x-founder-key`. Do not expose the key in browser code; a production web session/BFF must hold it server-side. For `code` tasks, Gemini first reads a bounded snapshot of the current repository from the configured base branch, then generates full-file proposals (up to five files) restricted to `src/`, `tests/`, `db/migrations/`, and `README.md`. Proposal validation is covered by automated tests. After a PR is opened, the Founder can request a CI diagnosis; if checks fail, Gemini receives check-run diagnostics and the current PR branch snapshot, then pushes a bounded repair to the same branch (maximum two repair attempts). Code publication has a one-time application state to prevent duplicate PR creation. A separate Founder-only `apply-code` action publishes the proposal to a new GitHub branch and opens a pull request; it never merges or deploys. Set `GITHUB_TOKEN` with repository Contents and Pull requests write permissions, plus optional `GITHUB_REPOSITORY` and `GITHUB_BASE_BRANCH`. The token is server-side only.
 
 Only the Gemini model provider is currently connected. `collaborate` runs three role-specific perspectives (Planner, Critic, Reviewer) concurrently, then a synthesis pass; these are role-separated calls to the same configured model, not independent model vendors or autonomous agents. All tasks require explicit Founder approval before execution; runtime concurrency is capped at two. Each model call has a 25-second timeout. This branch is a migration foundation and is not deployed. It does not yet migrate historical Sheets data, implement the full previous Agent/War Room/Recovery feature set, or replace the frontend.
