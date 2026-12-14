@@ -66,7 +66,7 @@ async function readBody(req) {
 function authorized(req, canonical) {
   const ts = String(req.headers['x-gayu-timestamp'] || '');
   const sig = String(req.headers['x-gayu-signature'] || '');
-  if (!/^\\d{13}$/.test(ts) || Math.abs(Date.now() - Number(ts)) > 300000) return false;
+  if (!/^\d{13}$/.test(ts) || Math.abs(Date.now() - Number(ts)) > 300000) return false;
   return safeEqual(hmac(ts + '.' + canonical), sig);
 }
 
@@ -157,7 +157,7 @@ async function handle(req, res) {
       }
     }
 
-    const match = req.method === 'GET' && req.url.match(/^\\/v1\\/checkpoints\\/(anchor_[a-zA-Z0-9-]+)$/);
+    const match = req.method === 'GET' && req.url.match(/^\/v1\/checkpoints\/(anchor_[a-zA-Z0-9-]+)$/);
     if (match) {
       if (!authorized(req, req.url)) return send(res, 401, { success: false, error: 'UNAUTHORIZED' });
       const found = await pool.query('SELECT * FROM gayu_remote_anchor WHERE checkpoint_id=$1', [match[1]]);
@@ -167,7 +167,7 @@ async function handle(req, res) {
     return send(res, 404, { success: false, error: 'NOT_FOUND' });
   } catch (e) {
     const code = e.message === 'BODY_TOO_LARGE' ? 413 : 500;
-    if (code === 500) process.stderr.write('request failed: ' + String(e.code || e.name || 'ERROR') + '\\n');
+    if (code === 500) process.stderr.write('request failed: ' + String(e.code || e.name || 'ERROR') + '\n');
     return send(res, code, { success: false, error: code === 413 ? 'BODY_TOO_LARGE' : 'INTERNAL_ERROR' });
   }
 }
@@ -179,9 +179,9 @@ server.keepAliveTimeout = 5000;
 
 (async () => {
   await init();
-  server.listen(PORT, '0.0.0.0', () => process.stdout.write('remote anchor listening on ' + PORT + '\\n'));
+  server.listen(PORT, '0.0.0.0', () => process.stdout.write('remote anchor listening on ' + PORT + '\n'));
 })().catch(e => {
-  process.stderr.write('startup failed: ' + String(e.code || e.name || 'ERROR') + '\\n');
+  process.stderr.write('startup failed: ' + String(e.code || e.name || 'ERROR') + '\n');
   process.exit(1);
 });
 
