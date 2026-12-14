@@ -106,6 +106,45 @@ app.post("/api/founder/agents/tasks/:id/review",founder,async(req,res)=>{
     await client.query("COMMIT");res.json({ok:true,status});
   }catch{await client.query("ROLLBACK");res.status(503).json({error:"task_review_failed"});}finally{client.release();}
 });
+async function githubRequest(path:string,method="GET",body?:any):Promise<any>{
+  if(!config.GITHUB_TOKEN)throw new Error("github_integration_not_configured");
+  const response=await fetch("https://api.github.com/repos/"+config.GITHUB_REPOSITORY+path,{
+    method,
+    headers:{"authorization":"Bearer "+config.GITHUB_TOKEN,"accept":"application/vnd.github+json","x-github-api-version":"2022-11-28","content-type":"application/json"},
+    body:body?JSON.stringify(body):undefined,
+    signal:AbortSignal.timeout(20000)
+  });
+  const data:any=await response.json().catch(()=>({}));
+  if(!response.ok)throw new Error("github_api_"+response.status);
+  return data;
+}
+async function readRepositoryContext(taskInput:string):Promise<string>{
+  const ref=await githubRequest("/git/ref/heads/"+encodeURIComponent(config.GITHUB_BASE_BRANCH));
+  const tree=await githubRequest("/git/trees/"+ref.object.sha+"?recursive=1");
+  const candidates=(tree.tree||[]).filter((item:any)=>item.type==="blob"&&(
+    item.path.startsWith("src/")||item.path.startsWith("tests/")||
+    item.path.startsWith("db/migrations/")||item.path==="README.md"
+  )&&!item.path.includes("node_modules/")).slice(0,30);
+  const terms=taskInput.toLowerCase().split(/[^a-z0-9_]+/).filter((x:string)=>x.length>2);
+  candidates.sort((a:any,b:any)=>{
+    const score=(p:string)=>terms.reduce((n:number,t:string)=>n+(p.toLowerCase().includes(t)?1:0),0);
+    return score(b.path)-score(a.path);
+  });
+  const selected=candidates.slice(0,12);
+  const chunks:string[]=[];
+  let total=0;
+  for(const item of selected){
+    if(total>=50000)break;
+    const file=await githubRequest("/contents/"+item.path.split("/").map(encodeURIComponent).join("/")+"?ref="+encodeURIComponent(config.GITHUB_BASE_BRANCH));
+    if(file.encoding!=="base64"||typeof file.content!=="string")continue;
+    const content=Buffer.from(file.content.replace(/\n/g,""),"base64").toString("utf8");
+    const clipped=content.slice(0,Math.min(12000,50000-total));
+    chunks.push("### FILE "+item.path+"\n"+clipped);
+    total+=clipped.length;
+  }
+  if(!chunks.length)throw new Error("repository_context_unavailable");
+  return chunks.join("\n\n");
+}
 async function callGemini(prompt:string,maxOutputTokens=1600):Promise<string>{
   const endpoint="https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(config.GEMINI_MODEL)+":generateContent?key="+encodeURIComponent(config.GEMINI_API_KEY);
   const upstream=await fetch(endpoint,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({contents:[{role:"user",parts:[{text:prompt}]}],generationConfig:{temperature:0.35,maxOutputTokens}}),signal:AbortSignal.timeout(25_000)});
@@ -145,7 +184,8 @@ app.post("/api/founder/agents/tasks/:id/run",founder,async(req,res)=>{
       output="## Planner\n"+perspectives[0].text+"\n\n## Critic\n"+perspectives[1].text+"\n\n## Reviewer\n"+perspectives[2].text+"\n\n## Synthesis\n"+synthesis;
     }else if(task.task_type==="code"){
       const instruction='You are the GPT AND YOU autonomous software engineer. Return ONLY JSON: {"summary":"...","files":[{"path":"...","content":"complete file contents","reason":"..."}],"tests":["..."]}. Maximum 5 files. Allowed paths: src/, tests/, db/migrations/, or README.md. Never modify secrets, package manifests, CI workflows, deployment configuration, or files outside this allowlist. Prefer small coherent improvements and include tests when feasible. Do not claim tests were run.'+safeInput;
-      const raw=await callGemini(instruction,6000);
+      const repositoryContext=await readRepositoryContext(task.input_text);
+      const raw=await callGemini(instruction+"\n\nCURRENT REPOSITORY CONTEXT (read-only snapshot from base branch "+config.GITHUB_BASE_BRANCH+"):\n"+repositoryContext+"\n\nMake changes consistent with existing architecture. Return complete replacement content only for files you actually change.",6000);
       const proposal=JSON.parse(raw);
       if(!proposal||typeof proposal.summary!=="string"||!Array.isArray(proposal.files)||proposal.files.length<1||proposal.files.length>5)throw new Error("invalid_code_proposal");
       for(const file of proposal.files){
