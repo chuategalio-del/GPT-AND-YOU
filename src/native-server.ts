@@ -5,6 +5,7 @@ import { Pool } from "pg";
 import { createHash, timingSafeEqual, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { parseCodeProposal } from "./code-proposal";
+import { buildChatSystemInstruction } from "./chat-context";
 
 const config = z.object({
   PORT: z.coerce.number().int().positive().default(8080),
@@ -47,8 +48,10 @@ app.post("/api/chat",founder,async(req,res)=>{
     await pool.query("INSERT INTO gayu_messages(conversation_id,role,content) VALUES($1,'user',$2)",[conversationId,parsed.data.message]);
     const history=await pool.query("SELECT role,content FROM gayu_messages WHERE conversation_id=$1 ORDER BY id DESC LIMIT 20",[conversationId]);
     const contents=history.rows.reverse().filter((m:any)=>m.role!=="system").map((m:any)=>({role:m.role==="assistant"?"model":"user",parts:[{text:m.content}]}));
+    const approvedMemory=await pool.query("SELECT memory_text FROM gayu_memory WHERE status='approved' ORDER BY created_at DESC LIMIT 50");
+    const systemInstruction=buildChatSystemInstruction(approvedMemory.rows);
     const endpoint="https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(config.GEMINI_MODEL)+":generateContent?key="+encodeURIComponent(config.GEMINI_API_KEY);
-    const upstream=await fetch(endpoint,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({contents,generationConfig:{temperature:0.7,maxOutputTokens:4096}})});
+    const upstream=await fetch(endpoint,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({systemInstruction:{parts:[{text:systemInstruction}]},contents,generationConfig:{temperature:0.7,maxOutputTokens:4096}})});
     if(!upstream.ok)return res.status(502).json({error:"model_provider_failed"});
     const payload:any=await upstream.json();
     const answer=payload.candidates?.[0]?.content?.parts?.map((p:any)=>p.text||"").join("").trim();
