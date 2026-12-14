@@ -272,7 +272,7 @@ app.post("/api/founder/agents/tasks/:id/repair-code",founder,async(req,res)=>{
     task=claimed.rows[0];
     const releaseLease=async()=>{await pool.query("UPDATE gayu_agent_tasks SET code_repair_in_progress=false,code_repair_started_at=NULL WHERE id=$1",[taskId]);};
     try{
-      const match=String(task.pull_request_url||"").match(/\\/pull\\/(\\d+)(?:\\/|$)/);
+      const match=String(task.pull_request_url||"").match(/\/pull\/(\d+)(?:\/|$)/);
       if(!match){await releaseLease();return res.status(409).json({error:"invalid_pull_request_reference"});}
       const pr=await githubRequest("/pulls/"+match[1]);
       const checks=await githubRequest("/commits/"+pr.head.sha+"/check-runs");
