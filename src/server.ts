@@ -381,7 +381,7 @@ app.post("/auth/logout", (req, res) => {
   res.json({ ok: true, authenticated: false });
 });
 
-app.get("/api/scripts/:scriptId/files", requireSession, async (req, res) => {
+app.get("/api/scripts/:scriptId/files", requireFounderSession, async (req, res) => {
   if (!env.ALLOWED_SCRIPT_ID) return res.status(503).json({ error: "script_allowlist_not_configured" });
   if (req.params.scriptId !== env.ALLOWED_SCRIPT_ID) {
     return res.status(403).json({ error: "script_not_allowlisted" });
