@@ -4,6 +4,7 @@ import rateLimit from "express-rate-limit";
 import { Pool } from "pg";
 import { createHash, timingSafeEqual, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { parseCodeProposal } from "./code-proposal";
 
 const config = z.object({
   PORT: z.coerce.number().int().positive().default(8080),
@@ -186,13 +187,7 @@ app.post("/api/founder/agents/tasks/:id/run",founder,async(req,res)=>{
       const instruction='You are the GPT AND YOU autonomous software engineer. Return ONLY JSON: {"summary":"...","files":[{"path":"...","content":"complete file contents","reason":"..."}],"tests":["..."]}. Maximum 5 files. Allowed paths: src/, tests/, db/migrations/, or README.md. Never modify secrets, package manifests, CI workflows, deployment configuration, or files outside this allowlist. Prefer small coherent improvements and include tests when feasible. Do not claim tests were run.'+safeInput;
       const repositoryContext=await readRepositoryContext(task.input_text);
       const raw=await callGemini(instruction+"\n\nCURRENT REPOSITORY CONTEXT (read-only snapshot from base branch "+config.GITHUB_BASE_BRANCH+"):\n"+repositoryContext+"\n\nMake changes consistent with existing architecture. Return complete replacement content only for files you actually change.",6000);
-      const proposal=JSON.parse(raw);
-      if(!proposal||typeof proposal.summary!=="string"||!Array.isArray(proposal.files)||proposal.files.length<1||proposal.files.length>5)throw new Error("invalid_code_proposal");
-      for(const file of proposal.files){
-        if(!file||typeof file.path!=="string"||typeof file.content!=="string"||file.content.length>60000)throw new Error("invalid_code_proposal");
-        const allowed=file.path==="README.md"||file.path.startsWith("src/")||file.path.startsWith("tests/")||file.path.startsWith("db/migrations/");
-        if(!allowed||file.path.includes("..")||file.path.startsWith("/"))throw new Error("disallowed_code_path");
-      }
+      const proposal=parseCodeProposal(raw);
       await pool.query("UPDATE gayu_agent_tasks SET code_proposal=$2 WHERE id=$1",[task.id,JSON.stringify(proposal)]);
       output=JSON.stringify({summary:proposal.summary,files:proposal.files.map((x:any)=>({path:x.path,reason:x.reason||""})),tests:proposal.tests||[]});
     }else{
