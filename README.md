@@ -1,45 +1,23 @@
-# GPT AND YOU — Remote Code Bridge
+# GPT AND YOU — Native Node.js Platform
 
-A controlled gateway for inspecting one allowlisted Google Apps Script project and preparing Founder-approved source changes.
+Google Apps Script is no longer part of the target architecture. The native backend runs on Node.js 20+ and PostgreSQL (Railway-compatible).
 
-## Current bootstrap scope
+## Included in this migration foundation
+- Native health/readiness endpoints.
+- PostgreSQL schema for conversations, messages, approved AI Memory, pending memory proposals, and audit events.
+- Gemini chat endpoint.
+- Founder-key protected API.
+- Memory approval is transactional: an item enters `gayu_memory` only after an explicit Founder approval.
+- Idempotent review protection through row locking and pending-state validation.
 
-- Node.js 20+ / TypeScript service suitable for Railway.
-- Google OAuth authorization using the least-privilege `script.projects.readonly` scope.
-- `GET /health` health check.
-- `GET /auth/google` starts Google OAuth.
-- `GET /auth/google/callback` completes authorization.
-- `GET /api/scripts/:scriptId/files` reads the allowlisted Apps Script project source.
+## Railway variables
+- `DATABASE_URL` — reference the Railway PostgreSQL service.
+- `FOUNDER_API_KEY` — random secret of at least 32 characters.
+- `GEMINI_API_KEY` — Gemini API key, stored only in Railway Variables.
+- `GEMINI_MODEL` — defaults to `gemini-2.5-flash`.
+- `PORT` — supplied by Railway.
 
-## Important limitations
-
-This is an initial foundation, not a production-ready deployment. Temporary OAuth state and session stores are held in process memory and are lost on restart. The callback displays a session token once; treat it as a secret. Before production use, replace this bootstrap session mechanism with a durable encrypted session store, secure browser session cookies, CSRF protections, and a reviewed login UX.
-
-## Required configuration
-
-Copy `.env.example` values into the deployment environment (Railway Variables). Never commit real credentials.
-
-- `GOOGLE_CLIENT_ID`
-- `GOOGLE_CLIENT_SECRET`
-- `GOOGLE_REDIRECT_URI` — exact deployed callback URL ending in `/auth/google/callback`
-- `ALLOWED_SCRIPT_ID` — the intended GPT AND YOU Apps Script ID
-- `PORT` — supplied by Railway
-
-In Google Cloud, enable the Google Apps Script API and configure the OAuth consent screen. Add the exact callback URL as an authorized redirect URI on the OAuth client.
-
-In the Apps Script dashboard, enable API access for third-party applications. The user must authorize the gateway with the read-only scope.
-
-## Safety boundaries
-
-- Only the configured script ID is accessible.
-- The gateway requests read-only Apps Script scope.
-- There is no source update, deployment, or execution endpoint in this bootstrap.
-- Do not add `script.projects` write scope until a separately reviewed approval workflow exists.
-- Apps Script `projects.updateContent` replaces the project's complete file set. Any future write path must first fetch and snapshot the complete current file set, produce a reviewable diff, require explicit Founder approval, and reject stale proposals if the live source changed.
-- Never log OAuth tokens, secrets, authorization codes, or full upstream error payloads.
-
-## Local checks
-
+## Build and run
 ```sh
 npm install
 npm run typecheck
@@ -47,4 +25,17 @@ npm run build
 npm start
 ```
 
-No Railway deployment is performed by this repository bootstrap.
+Apply `db/migrations/001_native_core.sql` once to the target PostgreSQL database before enabling the API.
+
+## API
+- `GET /health`
+- `GET /ready`
+- `POST /api/conversations`
+- `GET /api/conversations`
+- `GET /api/conversations/:id/messages`
+- `POST /api/chat` body: `{ "conversationId": "optional UUID", "message": "..." }`
+- `GET /api/founder/memory/proposals`
+- `POST /api/founder/memory/proposals/:id/review` body: `{ "decision": "approve" | "reject" }`
+- `GET /api/founder/memory`
+
+Founder endpoints require `x-founder-key`. Do not expose the key in browser code; a production web session/BFF must hold it server-side. This branch is a migration foundation and is not deployed. It does not yet migrate historical Sheets data, implement the full previous Agent/War Room/Recovery feature set, or replace the frontend.
