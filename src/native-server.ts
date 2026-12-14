@@ -125,7 +125,7 @@ async function readRepositoryContext(taskInput:string):Promise<string>{
   const candidates=(tree.tree||[]).filter((item:any)=>item.type==="blob"&&(
     item.path.startsWith("src/")||item.path.startsWith("tests/")||
     item.path.startsWith("db/migrations/")||item.path==="README.md"
-  )&&!item.path.includes("node_modules/")).slice(0,30);
+  )&&!item.path.includes("node_modules/"));
   const terms=taskInput.toLowerCase().split(/[^a-z0-9_]+/).filter((x:string)=>x.length>2);
   candidates.sort((a:any,b:any)=>{
     const score=(p:string)=>terms.reduce((n:number,t:string)=>n+(p.toLowerCase().includes(t)?1:0),0);
