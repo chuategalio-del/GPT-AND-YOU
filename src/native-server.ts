@@ -203,6 +203,12 @@ app.post("/api/founder/agents/tasks/:id/run",founder,async(req,res)=>{
     res.status(502).json({taskId:task.id,status:"failed",error:code});
   }
 });
+app.get("/api/founder/agents/tasks/:id/code-proposal",founder,async(req,res)=>{
+  const r=await pool.query("SELECT id,status,code_proposal,code_application_status,code_branch,pull_request_url,created_at FROM gayu_agent_tasks WHERE id=$1 AND task_type='code'",[req.params.id]);
+  if(!r.rowCount)return res.status(404).json({error:"code_task_not_found"});
+  if(!r.rows[0].code_proposal)return res.status(409).json({error:"code_proposal_not_ready"});
+  res.json({taskId:r.rows[0].id,status:r.rows[0].status,applicationStatus:r.rows[0].code_application_status,branch:r.rows[0].code_branch,pullRequestUrl:r.rows[0].pull_request_url,proposal:r.rows[0].code_proposal});
+});
 app.post("/api/founder/agents/tasks/:id/apply-code",founder,async(req,res)=>{
   if(!config.GITHUB_TOKEN)return res.status(503).json({error:"github_integration_not_configured"});
   const client=await pool.connect();
