@@ -25,7 +25,7 @@ npm run build
 npm start
 ```
 
-Apply `db/migrations/001_native_core.sql` once to the target PostgreSQL database before enabling the API.
+Apply migrations in order: `db/migrations/001_native_core.sql`, then `db/migrations/002_agent_runtime.sql`, before enabling the API.
 
 ## API
 - `GET /health`
@@ -36,6 +36,6 @@ Apply `db/migrations/001_native_core.sql` once to the target PostgreSQL database
 - `POST /api/chat` body: `{ "conversationId": "optional UUID", "message": "..." }`
 - `GET /api/founder/memory/proposals`
 - `POST /api/founder/memory/proposals/:id/review` body: `{ "decision": "approve" | "reject" }`
-- `GET /api/founder/memory`
+- `GET /api/founder/memory`\n- `POST /api/founder/agents/tasks` (Gemini tasks enter pending state)\n- `GET /api/founder/agents/tasks`\n- `POST /api/founder/agents/tasks/:id/review` (approve/reject)\n- `POST /api/founder/agents/tasks/:id/run` (approved tasks only; max 2 concurrent)\n- `GET /api/founder/agents/events`
 
-Founder endpoints require `x-founder-key`. Do not expose the key in browser code; a production web session/BFF must hold it server-side. This branch is a migration foundation and is not deployed. It does not yet migrate historical Sheets data, implement the full previous Agent/War Room/Recovery feature set, or replace the frontend.
+Founder endpoints require `x-founder-key`. Do not expose the key in browser code; a production web session/BFF must hold it server-side. Only the Gemini agent is currently executable. Agent task execution requires explicit approval first; the runtime enforces a maximum of two concurrent tasks. The runtime API is synchronous and bounded by a 45-second provider timeout. This branch is a migration foundation and is not deployed. It does not yet migrate historical Sheets data, implement the full previous Agent/War Room/Recovery feature set, or replace the frontend.
