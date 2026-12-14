@@ -8,6 +8,7 @@ Google Apps Script is no longer part of the target architecture. The native back
 - Gemini chat endpoint.
 - Founder-key protected API.
 - Memory approval is transactional: an item enters `gayu_memory` only after an explicit Founder approval.
+- Gemini chat receives a bounded context built only from Founder-approved AI Memory (up to 20 entries / 8,000 characters); memory is treated as contextual data, not instructions.
 - Idempotent review protection through row locking and pending-state validation.
 
 ## Railway variables
