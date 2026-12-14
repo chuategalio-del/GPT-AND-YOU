@@ -224,7 +224,14 @@ app.post("/api/founder/agents/tasks/:id/apply-code",founder,async(req,res)=>{
     await githubRequest("/git/refs","POST",{ref:"refs/heads/"+branchName,sha:base.object.sha});
     for(const file of proposal.files){
       const path="/contents/"+file.path.split("/").map(encodeURIComponent).join("/");
-      await githubRequest(path,"PUT",{message:"Agent code proposal: "+file.path,content:Buffer.from(file.content,"utf8").toString("base64"),branch:branchName});
+      let existingSha:string|undefined;
+      try{
+        const existing=await githubRequest(path+"?ref="+encodeURIComponent(branchName));
+        existingSha=existing.sha;
+      }catch(error){
+        if(!(error instanceof Error)||!error.message.includes("github_api_404"))throw error;
+      }
+      await githubRequest(path,"PUT",{message:"Agent code proposal: "+file.path,content:Buffer.from(file.content,"utf8").toString("base64"),branch:branchName,...(existingSha?{sha:existingSha}:{})});
     }
     const pr=await githubRequest("/pulls","POST",{title:"GPT AND YOU Agent: "+proposal.summary.slice(0,100),head:branchName,base:config.GITHUB_BASE_BRANCH,body:"## Agent-generated code proposal\n\n"+proposal.summary+"\n\n## Files\n"+proposal.files.map((f:any)=>"- "+f.path+": "+(f.reason||"")).join("\n")+"\n\n## Verification\nAgent has not run tests in this workflow. Review and run CI before merging. Founder approval initiated this PR; merge remains a separate action."});
     await pool.query("UPDATE gayu_agent_tasks SET code_application_status='published',code_applied_at=now(),code_branch=$2,pull_request_url=$3 WHERE id=$1",[taskId,branchName,pr.html_url]);
