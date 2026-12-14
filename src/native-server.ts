@@ -90,7 +90,7 @@ app.post("/api/founder/agents/tasks",founder,async(req,res)=>{
   }catch{res.status(503).json({error:"task_submission_failed"});}
 });
 app.get("/api/founder/agents/tasks",founder,async(_req,res)=>{
-  const r=await pool.query("SELECT id,agent_id,task_type,input_text,status,output_text,error_code,created_at,reviewed_at,started_at,completed_at FROM gayu_agent_tasks ORDER BY created_at DESC LIMIT 100");
+  const r=await pool.query("SELECT id,agent_id,task_type,input_text,status,output_text,error_code,code_application_status,code_branch,pull_request_url,code_revision_count,created_at,reviewed_at,started_at,completed_at FROM gayu_agent_tasks ORDER BY created_at DESC LIMIT 100");
   res.json({items:r.rows});
 });
 app.post("/api/founder/agents/tasks/:id/review",founder,async(req,res)=>{
@@ -262,10 +262,11 @@ app.post("/api/founder/agents/tasks/:id/repair-code",founder,async(req,res)=>{
     const pr=await githubRequest("/pulls/"+match[1]);
     const checks=await githubRequest("/commits/"+pr.head.sha+"/check-runs");
     const checkRuns=Array.isArray(checks.check_runs)?checks.check_runs:[];
+    if(!checkRuns.length)return res.status(409).json({error:"ci_checks_not_found"});
     const unfinished=checkRuns.some((x:any)=>x.status!=="completed");
     if(unfinished)return res.status(409).json({error:"ci_still_running",checks:checkRuns.map((x:any)=>({name:x.name,status:x.status}))});
     const failures=checkRuns.filter((x:any)=>x.conclusion==="failure"||x.conclusion==="timed_out"||x.conclusion==="action_required");
-    if(!failures.length)return res.json({ok:true,ci:"passed_or_no_failures",checks:checkRuns.map((x:any)=>({name:x.name,conclusion:x.conclusion}))});
+    if(!failures.length){const allPassed=checkRuns.every((x:any)=>["success","skipped","neutral"].includes(x.conclusion));return res.json({ok:true,ci:allPassed?"passed":"no_failed_checks",checks:checkRuns.map((x:any)=>({name:x.name,conclusion:x.conclusion}))});}
     const diagnostics=failures.map((x:any)=>({name:x.name,conclusion:x.conclusion,title:x.output?.title||"",summary:String(x.output?.summary||"").slice(0,5000),text:String(x.output?.text||"").slice(0,3000)}));
     const repoContext=await readRepositoryContext("repair failing CI checks and fix the Agent-generated implementation",pr.head.ref);
     const prompt="You are GPT AND YOU's senior autonomous repair engineer. Fix the failing CI checks in this existing pull request. Return ONLY the strict JSON code proposal format with summary, files, tests. Do not change unrelated behavior. Use the current branch files as source of truth. Respect the existing code allowlist and return complete replacement contents for at most five files.\n\nCI diagnostics:\n"+JSON.stringify(diagnostics)+"\n\nCurrent PR proposal context:\n"+JSON.stringify(task.code_proposal)+"\n\nCurrent branch repository snapshot:\n"+repoContext;
