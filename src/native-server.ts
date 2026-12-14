@@ -11,6 +11,9 @@ const config = z.object({
   FOUNDER_API_KEY: z.string().min(32),
   GEMINI_API_KEY: z.string().min(1),
   GEMINI_MODEL: z.string().default("gemini-2.5-flash"),
+  GITHUB_TOKEN: z.string().optional(),
+  GITHUB_REPOSITORY: z.string().default("chuategalio-del/GPT-AND-YOU"),
+  GITHUB_BASE_BRANCH: z.string().default("main"),
   NODE_ENV: z.enum(["development","production","test"]).default("production")
 }).parse(process.env);
 
@@ -73,7 +76,7 @@ app.get("/api/founder/memory",founder,async(_req,res)=>{const r=await pool.query
 
 const taskInput = z.object({
   agentId: z.literal("agent:gemini"),
-  taskType: z.enum(["analyze","draft","research","collaborate"]),
+  taskType: z.enum(["analyze","draft","research","collaborate","code"]),
   input: z.string().min(1).max(12000)
 });
 app.post("/api/founder/agents/tasks",founder,async(req,res)=>{
