@@ -41,6 +41,7 @@ Apply migrations in order: `db/migrations/001_native_core.sql`, then `db/migrati
 - `POST /api/founder/memory/proposals/:id/review` body: `{ "decision": "approve" | "reject" }`
 - `GET /api/founder/memory`
 - `POST /api/founder/agents/tasks` (Gemini tasks enter pending state; task types include `collaborate` and `code`)
+- `GET /api/founder/agents/tasks/:id/code-proposal` (inspect full generated files before approving publication)
 - `POST /api/founder/agents/tasks/:id/apply-code` (Founder-approved code proposal is published to an isolated GitHub branch and opened as a PR)
 - `GET /api/founder/agents/tasks`
 - `POST /api/founder/agents/tasks/:id/review` (approve/reject)
