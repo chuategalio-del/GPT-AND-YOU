@@ -1,0 +1,77 @@
+import express, { Request, Response, NextFunction } from "express";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import { Pool } from "pg";
+import { createHash, timingSafeEqual, randomUUID } from "node:crypto";
+import { z } from "zod";
+
+const config = z.object({
+  PORT: z.coerce.number().int().positive().default(8080),
+  DATABASE_URL: z.string().min(1),
+  FOUNDER_API_KEY: z.string().min(32),
+  GEMINI_API_KEY: z.string().min(1),
+  GEMINI_MODEL: z.string().default("gemini-2.5-flash"),
+  NODE_ENV: z.enum(["development","production","test"]).default("production")
+}).parse(process.env);
+
+const pool = new Pool({ connectionString: config.DATABASE_URL, ssl: config.NODE_ENV === "production" ? { rejectUnauthorized: false } : undefined, max: 10 });
+const app = express();
+app.disable("x-powered-by");
+app.use(helmet());
+app.use(express.json({limit:"64kb"}));
+app.use(rateLimit({windowMs:60_000,limit:90,standardHeaders:true,legacyHeaders:false}));
+
+function founder(req: Request,res: Response,next: NextFunction) {
+  const supplied = req.header("x-founder-key") || "";
+  const a = createHash("sha256").update(supplied).digest();
+  const b = createHash("sha256").update(config.FOUNDER_API_KEY).digest();
+  if (!timingSafeEqual(a,b)) return res.status(401).json({error:"founder_auth_required"});
+  next();
+}
+app.get("/health",(_req,res)=>res.json({ok:true,service:"gpt-and-you-native"}));
+app.get("/ready",async(_req,res)=>{try{await pool.query("SELECT 1");res.json({ok:true,database:"connected"});}catch{res.status(503).json({ok:false,database:"unavailable"});}});
+app.post("/api/conversations",founder,async(_req,res)=>{try{const r=await pool.query("INSERT INTO gayu_conversations DEFAULT VALUES RETURNING id,title,created_at");res.status(201).json(r.rows[0]);}catch{res.status(503).json({error:"database_unavailable"});}});
+app.get("/api/conversations",founder,async(_req,res)=>{const r=await pool.query("SELECT id,title,created_at,updated_at FROM gayu_conversations ORDER BY updated_at DESC LIMIT 100");res.json({items:r.rows});});
+app.get("/api/conversations/:id/messages",founder,async(req,res)=>{const r=await pool.query("SELECT id,role,content,created_at FROM gayu_messages WHERE conversation_id=$1 ORDER BY id LIMIT 500",[req.params.id]);res.json({items:r.rows});});
+app.post("/api/chat",founder,async(req,res)=>{
+  const parsed=z.object({conversationId:z.string().uuid().optional(),message:z.string().min(1).max(12000)}).safeParse(req.body);
+  if(!parsed.success)return res.status(400).json({error:"invalid_request"});
+  try{
+    let conversationId=parsed.data.conversationId;
+    if(conversationId){const exists=await pool.query("SELECT id FROM gayu_conversations WHERE id=$1",[conversationId]);if(!exists.rowCount)return res.status(404).json({error:"conversation_not_found"});}
+    else {const c=await pool.query("INSERT INTO gayu_conversations DEFAULT VALUES RETURNING id");conversationId=c.rows[0].id;}
+    await pool.query("INSERT INTO gayu_messages(conversation_id,role,content) VALUES($1,'user',$2)",[conversationId,parsed.data.message]);
+    const history=await pool.query("SELECT role,content FROM gayu_messages WHERE conversation_id=$1 ORDER BY id DESC LIMIT 20",[conversationId]);
+    const contents=history.rows.reverse().filter((m:any)=>m.role!=="system").map((m:any)=>({role:m.role==="assistant"?"model":"user",parts:[{text:m.content}]}));
+    const endpoint="https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(config.GEMINI_MODEL)+":generateContent?key="+encodeURIComponent(config.GEMINI_API_KEY);
+    const upstream=await fetch(endpoint,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({contents,generationConfig:{temperature:0.7,maxOutputTokens:4096}})});
+    if(!upstream.ok)return res.status(502).json({error:"model_provider_failed"});
+    const payload:any=await upstream.json();
+    const answer=payload.candidates?.[0]?.content?.parts?.map((p:any)=>p.text||"").join("").trim();
+    if(!answer)return res.status(502).json({error:"empty_model_response"});
+    await pool.query("INSERT INTO gayu_messages(conversation_id,role,content) VALUES($1,'assistant',$2)",[conversationId,answer]);
+    await pool.query("UPDATE gayu_conversations SET updated_at=now() WHERE id=$1",[conversationId]);
+    res.json({conversationId,answer});
+  }catch{res.status(503).json({error:"chat_temporarily_unavailable"});}
+});
+app.get("/api/founder/memory/proposals",founder,async(_req,res)=>{const r=await pool.query("SELECT id,memory_text,rationale,status,created_at FROM gayu_memory_proposals WHERE status='pending' ORDER BY created_at");res.json({items:r.rows});});
+app.post("/api/founder/memory/proposals/:id/review",founder,async(req,res)=>{
+  const parsed=z.object({decision:z.enum(["approve","reject"])}).safeParse(req.body);
+  if(!parsed.success)return res.status(400).json({error:"invalid_decision"});
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const p=await client.query("SELECT id,memory_text,status FROM gayu_memory_proposals WHERE id=$1 FOR UPDATE",[req.params.id]);
+    if(!p.rowCount||p.rows[0].status!=="pending"){await client.query("ROLLBACK");return res.status(409).json({error:"proposal_not_pending"});}
+    if(parsed.data.decision==="approve")await client.query("INSERT INTO gayu_memory(memory_text) VALUES($1)",[p.rows[0].memory_text]);
+    await client.query("UPDATE gayu_memory_proposals SET status=$2,reviewed_at=now() WHERE id=$1",[req.params.id,parsed.data.decision==="approve"?"approved":"rejected"]);
+    await client.query("INSERT INTO gayu_audit_events(actor,action,target_id,details) VALUES('founder',$1,$2,$3)",["memory_"+parsed.data.decision,req.params.id,JSON.stringify({proposalId:req.params.id})]);
+    await client.query("COMMIT");res.json({ok:true,decision:parsed.data.decision});
+  }catch{await client.query("ROLLBACK");res.status(503).json({error:"review_failed"});}finally{client.release();}
+});
+app.get("/api/founder/memory",founder,async(_req,res)=>{const r=await pool.query("SELECT id,memory_text,created_at FROM gayu_memory WHERE status='approved' ORDER BY created_at DESC LIMIT 500");res.json({items:r.rows});});
+app.use((_req,res)=>res.status(404).json({error:"not_found"}));
+app.use((_err:unknown,_req:Request,res:Response,_next:NextFunction)=>res.status(500).json({error:"internal_error"}));
+const server=app.listen(config.PORT,"0.0.0.0",()=>process.stdout.write("GPT AND YOU native backend listening\n"));
+async function shutdown(){server.close();await pool.end();process.exit(0);}
+process.on("SIGTERM",shutdown);process.on("SIGINT",shutdown);
