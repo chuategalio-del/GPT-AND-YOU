@@ -72,7 +72,7 @@ app.post("/api/founder/memory/proposals/:id/review",founder,async(req,res)=>{
 app.get("/api/founder/memory",founder,async(_req,res)=>{const r=await pool.query("SELECT id,memory_text,created_at FROM gayu_memory WHERE status='approved' ORDER BY created_at DESC LIMIT 500");res.json({items:r.rows});});
 
 const taskInput = z.object({
-  agentId: z.enum(["agent:gemini","agent:script"]),
+  agentId: z.literal("agent:gemini"),
   taskType: z.enum(["analyze","draft","research"]),
   input: z.string().min(1).max(12000)
 });
