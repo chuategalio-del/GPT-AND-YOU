@@ -214,38 +214,29 @@ app.post("/api/founder/agents/tasks/:id/apply-code",founder,async(req,res)=>{
   let proposal:any; const taskId=req.params.id;
   try{
     await client.query("BEGIN");
-    const t=await client.query("SELECT id,status,code_proposal FROM gayu_agent_tasks WHERE id=$1 FOR UPDATE",[taskId]);
+    const t=await client.query("SELECT id,status,code_proposal,code_application_status FROM gayu_agent_tasks WHERE id=$1 FOR UPDATE",[taskId]);
     if(!t.rowCount||t.rows[0].status!=="completed"||!t.rows[0].code_proposal){await client.query("ROLLBACK");return res.status(409).json({error:"completed_code_proposal_required"});}
+    if(!["pending","failed"].includes(t.rows[0].code_application_status)){await client.query("ROLLBACK");return res.status(409).json({error:"code_proposal_already_applied_or_in_progress"});}
     proposal=t.rows[0].code_proposal;
-    await client.query("UPDATE gayu_agent_tasks SET status='running' WHERE id=$1",[taskId]);
+    await client.query("UPDATE gayu_agent_tasks SET code_application_status='publishing' WHERE id=$1",[taskId]);
     await client.query("INSERT INTO gayu_agent_events(task_id,actor,event_type) VALUES($1,'founder','code_application_approved')",[taskId]);
     await client.query("COMMIT");
   }catch{await client.query("ROLLBACK");client.release();return res.status(503).json({error:"code_approval_failed"});}
   client.release();
-  const api="https://api.github.com/repos/"+config.GITHUB_REPOSITORY;
-  const headers={"authorization":"Bearer "+config.GITHUB_TOKEN,"accept":"application/vnd.github+json","x-github-api-version":"2022-11-28","content-type":"application/json"};
-  const gh=async(path:string,method="GET",body?:any)=>{
-    const r=await fetch(api+path,{method,headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(20000)});
-    const data:any=await r.json().catch(()=>({}));
-    if(!r.ok)throw new Error("github_api_"+r.status);
-    return data;
-  };
   const branchName="agent/code-"+String(taskId).slice(0,8)+"-"+Date.now();
   try{
-    const base=await gh("/git/ref/heads/"+encodeURIComponent(config.GITHUB_BASE_BRANCH));
-    await gh("/git/refs","POST",{ref:"refs/heads/"+branchName,sha:base.object.sha});
+    const base=await githubRequest("/git/ref/heads/"+encodeURIComponent(config.GITHUB_BASE_BRANCH));
+    await githubRequest("/git/refs","POST",{ref:"refs/heads/"+branchName,sha:base.object.sha});
     for(const file of proposal.files){
       const path="/contents/"+file.path.split("/").map(encodeURIComponent).join("/");
-      let sha:string|undefined;
-      try{const existing=await gh(path+"?ref="+encodeURIComponent(branchName));sha=existing.sha;}catch(e){if(!(e instanceof Error)||!e.message.includes("github_api_404"))throw e;}
-      await gh(path,"PUT",{message:"Agent code proposal: "+file.path,content:Buffer.from(file.content,"utf8").toString("base64"),branch:branchName,...(sha?{sha}:{})});
+      await githubRequest(path,"PUT",{message:"Agent code proposal: "+file.path,content:Buffer.from(file.content,"utf8").toString("base64"),branch:branchName});
     }
-    const pr=await gh("/pulls","POST",{title:"GPT AND YOU Agent: "+proposal.summary.slice(0,100),head:branchName,base:config.GITHUB_BASE_BRANCH,body:"## Agent-generated code proposal\n\n"+proposal.summary+"\n\n## Files\n"+proposal.files.map((f:any)=>"- "+f.path+": "+(f.reason||"")).join("\n")+"\n\n## Verification\nAgent has not run tests in this workflow. Review and run CI before merging. Founder approval initiated this PR; merge remains a separate action."});
-    await pool.query("UPDATE gayu_agent_tasks SET status='completed',code_branch=$2,pull_request_url=$3 WHERE id=$1",[taskId,branchName,pr.html_url]);
+    const pr=await githubRequest("/pulls","POST",{title:"GPT AND YOU Agent: "+proposal.summary.slice(0,100),head:branchName,base:config.GITHUB_BASE_BRANCH,body:"## Agent-generated code proposal\n\n"+proposal.summary+"\n\n## Files\n"+proposal.files.map((f:any)=>"- "+f.path+": "+(f.reason||"")).join("\n")+"\n\n## Verification\nAgent has not run tests in this workflow. Review and run CI before merging. Founder approval initiated this PR; merge remains a separate action."});
+    await pool.query("UPDATE gayu_agent_tasks SET code_application_status='published',code_applied_at=now(),code_branch=$2,pull_request_url=$3 WHERE id=$1",[taskId,branchName,pr.html_url]);
     await pool.query("INSERT INTO gayu_agent_events(task_id,actor,event_type,details) VALUES($1,'runtime','code_pull_request_created',$2)",[taskId,JSON.stringify({branch:branchName,url:pr.html_url})]);
     res.status(201).json({taskId,branch:branchName,pullRequestUrl:pr.html_url});
   }catch(e){
-    await pool.query("UPDATE gayu_agent_tasks SET status='failed',error_code='code_publish_failed' WHERE id=$1",[taskId]);
+    await pool.query("UPDATE gayu_agent_tasks SET code_application_status='failed',error_code='code_publish_failed' WHERE id=$1",[taskId]);
     await pool.query("INSERT INTO gayu_agent_events(task_id,actor,event_type,details) VALUES($1,'runtime','code_publish_failed',$2)",[taskId,JSON.stringify({error:e instanceof Error?e.message:"unknown"})]);
     res.status(502).json({taskId,error:"code_publish_failed"});
   }
