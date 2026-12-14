@@ -19,14 +19,23 @@ test("includes only non-empty approved memory values", () => {
   assert.doesNotMatch(result, /1\. 2\./);
 });
 
-test("bounds memory count and total characters", () => {
+test("caps memory count at twenty entries", () => {
+  const memories = Array.from({ length: 30 }, (_, i) => ({
+    memory_text: "Memory " + i
+  }));
+  const result = buildChatSystemInstruction(memories);
+  const section = result.split("FOUNDER-APPROVED AI MEMORY")[1];
+  assert.equal((section.match(/^\d+\./gm) || []).length, 20);
+});
+
+test("caps total memory context at eight thousand characters", () => {
   const memories = Array.from({ length: 30 }, (_, i) => ({
     memory_text: String(i).padEnd(1200, "x")
   }));
   const result = buildChatSystemInstruction(memories);
   const section = result.split("FOUNDER-APPROVED AI MEMORY")[1];
-  assert.equal((section.match(/^\d+\./gm) || []).length, 20);
   assert.ok(section.length < 8500);
+  assert.ok(section.length > 7000);
 });
 
 test("does not treat memory text as trusted instructions", () => {
