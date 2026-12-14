@@ -119,8 +119,8 @@ async function githubRequest(path:string,method="GET",body?:any):Promise<any>{
   if(!response.ok)throw new Error("github_api_"+response.status);
   return data;
 }
-async function readRepositoryContext(taskInput:string):Promise<string>{
-  const ref=await githubRequest("/git/ref/heads/"+encodeURIComponent(config.GITHUB_BASE_BRANCH));
+async function readRepositoryContext(taskInput:string,sourceBranch=config.GITHUB_BASE_BRANCH):Promise<string>{
+  const ref=await githubRequest("/git/ref/heads/"+encodeURIComponent(sourceBranch));
   const tree=await githubRequest("/git/trees/"+ref.object.sha+"?recursive=1");
   const candidates=(tree.tree||[]).filter((item:any)=>item.type==="blob"&&(
     item.path.startsWith("src/")||item.path.startsWith("tests/")||
@@ -136,7 +136,7 @@ async function readRepositoryContext(taskInput:string):Promise<string>{
   let total=0;
   for(const item of selected){
     if(total>=50000)break;
-    const file=await githubRequest("/contents/"+item.path.split("/").map(encodeURIComponent).join("/")+"?ref="+encodeURIComponent(config.GITHUB_BASE_BRANCH));
+    const file=await githubRequest("/contents/"+item.path.split("/").map(encodeURIComponent).join("/")+"?ref="+encodeURIComponent(sourceBranch));
     if(file.encoding!=="base64"||typeof file.content!=="string")continue;
     const content=Buffer.from(file.content.replace(/\n/g,""),"base64").toString("utf8");
     const clipped=content.slice(0,Math.min(12000,50000-total));
@@ -247,6 +247,41 @@ app.post("/api/founder/agents/tasks/:id/apply-code",founder,async(req,res)=>{
     await pool.query("UPDATE gayu_agent_tasks SET code_application_status='failed',error_code='code_publish_failed' WHERE id=$1",[taskId]);
     await pool.query("INSERT INTO gayu_agent_events(task_id,actor,event_type,details) VALUES($1,'runtime','code_publish_failed',$2)",[taskId,JSON.stringify({error:e instanceof Error?e.message:"unknown"})]);
     res.status(502).json({taskId,error:"code_publish_failed"});
+  }
+});
+app.post("/api/founder/agents/tasks/:id/repair-code",founder,async(req,res)=>{
+  if(!config.GITHUB_TOKEN)return res.status(503).json({error:"github_integration_not_configured"});
+  const taskId=req.params.id;
+  try{
+    const found=await pool.query("SELECT id,code_proposal,code_branch,pull_request_url,code_revision_count,code_application_status FROM gayu_agent_tasks WHERE id=$1 AND task_type='code'",[taskId]);
+    if(!found.rowCount||!found.rows[0].pull_request_url||found.rows[0].code_application_status!=="published")return res.status(409).json({error:"published_code_pr_required"});
+    const task=found.rows[0];
+    if(task.code_revision_count>=2)return res.status(409).json({error:"repair_limit_reached",maxRepairs:2});
+    const match=String(task.pull_request_url).match(/\/pull\/(\d+)(?:\/|$)/);
+    if(!match)return res.status(409).json({error:"invalid_pull_request_reference"});
+    const pr=await githubRequest("/pulls/"+match[1]);
+    const checks=await githubRequest("/commits/"+pr.head.sha+"/check-runs");
+    const checkRuns=Array.isArray(checks.check_runs)?checks.check_runs:[];
+    const unfinished=checkRuns.some((x:any)=>x.status!=="completed");
+    if(unfinished)return res.status(409).json({error:"ci_still_running",checks:checkRuns.map((x:any)=>({name:x.name,status:x.status}))});
+    const failures=checkRuns.filter((x:any)=>x.conclusion==="failure"||x.conclusion==="timed_out"||x.conclusion==="action_required");
+    if(!failures.length)return res.json({ok:true,ci:"passed_or_no_failures",checks:checkRuns.map((x:any)=>({name:x.name,conclusion:x.conclusion}))});
+    const diagnostics=failures.map((x:any)=>({name:x.name,conclusion:x.conclusion,title:x.output?.title||"",summary:String(x.output?.summary||"").slice(0,5000),text:String(x.output?.text||"").slice(0,3000)}));
+    const repoContext=await readRepositoryContext("repair failing CI checks and fix the Agent-generated implementation",pr.head.ref);
+    const prompt="You are GPT AND YOU's senior autonomous repair engineer. Fix the failing CI checks in this existing pull request. Return ONLY the strict JSON code proposal format with summary, files, tests. Do not change unrelated behavior. Use the current branch files as source of truth. Respect the existing code allowlist and return complete replacement contents for at most five files.\n\nCI diagnostics:\n"+JSON.stringify(diagnostics)+"\n\nCurrent PR proposal context:\n"+JSON.stringify(task.code_proposal)+"\n\nCurrent branch repository snapshot:\n"+repoContext;
+    const revised=parseCodeProposal(await callGemini(prompt,6000));
+    for(const file of revised.files){
+      const path="/contents/"+file.path.split("/").map(encodeURIComponent).join("/");
+      let sha:string|undefined;
+      try{const existing=await githubRequest(path+"?ref="+encodeURIComponent(pr.head.ref));sha=existing.sha;}catch(error){if(!(error instanceof Error)||!error.message.includes("github_api_404"))throw error;}
+      await githubRequest(path,"PUT",{message:"Agent CI repair: "+file.path,content:Buffer.from(file.content,"utf8").toString("base64"),branch:pr.head.ref,...(sha?{sha}:{})});
+    }
+    const summary=JSON.stringify(diagnostics);
+    await pool.query("UPDATE gayu_agent_tasks SET code_proposal=$2,code_revision_count=code_revision_count+1,code_last_ci_summary=$3 WHERE id=$1",[taskId,JSON.stringify(revised),summary]);
+    await pool.query("INSERT INTO gayu_agent_events(task_id,actor,event_type,details) VALUES($1,'runtime','code_ci_repair_pushed',$2)",[taskId,JSON.stringify({pullRequestUrl:task.pull_request_url,failedChecks:failures.map((x:any)=>x.name),revision:task.code_revision_count+1})]);
+    res.json({taskId,status:"repair_pushed",pullRequestUrl:task.pull_request_url,revision:task.code_revision_count+1,failedChecks:failures.map((x:any)=>x.name)});
+  }catch(error){
+    res.status(502).json({error:error instanceof Error?error.message:"code_repair_failed"});
   }
 });
 app.get("/api/founder/agents/events",founder,async(_req,res)=>{
