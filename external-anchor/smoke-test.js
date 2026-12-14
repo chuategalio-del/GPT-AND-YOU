@@ -2,10 +2,10 @@
 const crypto = require('node:crypto');
 const { Pool } = require('pg');
 
-const BASE = String(process.env.REMOTE_ANCHOR_BASE_URL || '').replace(/\\/$/, '');
+const BASE = String(process.env.REMOTE_ANCHOR_BASE_URL || '').replace(/\/$/, '');
 const SECRET = String(process.env.REMOTE_ANCHOR_HMAC_SECRET || '');
 const DATABASE_URL = String(process.env.DATABASE_URL || '');
-if (!/^https:\\/\\//i.test(BASE)) throw new Error('REMOTE_ANCHOR_BASE_URL must be HTTPS');
+if (!/^https:\/\//i.test(BASE)) throw new Error('REMOTE_ANCHOR_BASE_URL must be HTTPS');
 if (SECRET.length < 32) throw new Error('REMOTE_ANCHOR_HMAC_SECRET must be at least 32 characters');
 if (!DATABASE_URL) throw new Error('DATABASE_URL is required');
 
@@ -54,7 +54,7 @@ function makePayload(id) {
   if (ready.status !== 200 || ready.json?.database !== 'connected' || ready.json?.appendOnlyGuard !== 'enabled') fail('PostgreSQL readiness and append-only trigger', ready);
   pass('PostgreSQL readiness and append-only trigger');
 
-  const unauthorized = await call('POST', '/v1/checkpoints', makePayload('anchor_m223-unauthorized'));
+  const unauthorized = await call('POST', '/v1/checkpoints', makePayload('anchor_m223-unauthorized'), '');
   if (unauthorized.status !== 401) fail('Unauthenticated write rejected', unauthorized);
   pass('Unauthenticated write rejected');
 
@@ -131,8 +131,8 @@ function makePayload(id) {
     await pool.end();
   }
 
-  process.stdout.write(JSON.stringify({ status: 'PASS', checks, total: checks.length }, null, 2) + '\\n');
+  process.stdout.write(JSON.stringify({ status: 'PASS', checks, total: checks.length }, null, 2) + '\n');
 })().catch(error => {
-  process.stderr.write(JSON.stringify({ status: 'FAIL', failedCheck: error.message, checks }, null, 2) + '\\n');
+  process.stderr.write(JSON.stringify({ status: 'FAIL', failedCheck: error.message, checks }, null, 2) + '\n');
   process.exit(1);
 });
